@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from typesafe_sdk import Box, Choice, Content, Noul, NoulCriteria, Question, Score
-
+from .content import Entry
 from .decisions import (
     BoxDecision,
     BundleDecision,
@@ -20,12 +19,13 @@ from .decisions import (
     decision_spec_fingerprint,
     load_decision,
 )
+from .questions import BoxQuestion, ChoiceQuestion, NoulQuestion, PortableQuestion, ScoreQuestion
 
 
 def validate_choice_criteria(
-    choices: Mapping[str, Content | None] | Sequence[str],
-) -> dict[str, Content | None]:
-    """Normalize and validate Choice criteria before an SDK request."""
+    choices: Mapping[str, Entry] | Sequence[str],
+) -> dict[str, Entry]:
+    """Normalize and validate Choice criteria for portable question content."""
     if isinstance(choices, Mapping):
         criteria = dict(choices)
     else:
@@ -41,63 +41,12 @@ def validate_choice_criteria(
     return criteria
 
 
-def validate_score_levels(levels: Sequence[Content]) -> list[Content]:
-    """Normalize and validate ordered Score levels before an SDK request."""
+def validate_score_levels(levels: Sequence[Entry]) -> list[Entry]:
+    """Normalize and validate ordered Score levels for portable question content."""
     values = list(levels)
     if not 2 <= len(values) <= 10:
         raise ValueError("score requires between 2 and 10 levels")
     return values
-
-
-def build_noul(
-    question: Content | None,
-    *,
-    true: Content | None = None,
-    false: Content | None = None,
-) -> Noul:
-    """Build the official SDK Noul question used by live and compiled requests."""
-    criteria: NoulCriteria | None = None
-    if true is not None or false is not None:
-        criteria = {"true": true, "false": false}
-    return Noul(instructions=question, criteria=criteria)
-
-
-def build_choice(
-    question: Content | None,
-    choices: Mapping[str, Content | None] | Sequence[str],
-) -> Choice:
-    """Build the official SDK Choice question used by live and compiled requests."""
-    return Choice(instructions=question, criteria=validate_choice_criteria(choices))
-
-
-def build_score(question: Content | None, levels: Sequence[Content]) -> Score:
-    """Build the official SDK Score question used by live and compiled requests."""
-    return Score(instructions=question, criteria=validate_score_levels(levels))
-
-
-def build_box(question: Content | None) -> Box:
-    """Build the official SDK Box question used by live and compiled requests."""
-    return Box(instructions=question)
-
-
-def build_question(decision: Decision) -> Question:
-    """Build the SDK question for a validated primitive decision declaration."""
-    if isinstance(decision, NoulDecision):
-        return build_noul(decision.question, true=decision.true, false=decision.false)
-    if isinstance(decision, ChoiceDecision):
-        return build_choice(decision.question, decision.options)
-    if isinstance(decision, ScoreDecision):
-        return build_score(decision.question, decision.levels)
-    if isinstance(decision, BoxDecision):
-        return build_box(decision.question)
-    raise TypeError(f"Unsupported decision type: {type(decision).__name__}")
-
-
-def build_decision_questions(decision: Decision) -> dict[str, Question]:
-    """Build all SDK questions for a primitive or bundle declaration."""
-    if isinstance(decision, BundleDecision):
-        return {name: build_question(child) for name, child in decision.questions.items()}
-    return {"answer": build_question(decision)}
 
 
 def _config_identifier(path: Path) -> str:
@@ -116,7 +65,7 @@ class CompiledDecision:
     name: str
     kind: str
     state: Any
-    questions: dict[str, Question]
+    questions: dict[str, PortableQuestion]
     model: str | None
     config_path: Path
     schema: int
@@ -134,25 +83,43 @@ class CompiledDecision:
             },
             "request": {
                 "state": self.state,
-                "questions": {name: _question_to_dict(question) for name, question in self.questions.items()},
+                "questions": {name: question.to_dict() for name, question in self.questions.items()},
                 "model": self.model,
             },
         }
 
 
-def _question_to_dict(question: Question) -> dict[str, Any]:
-    """Serialize either an SDK question model or its raw dictionary form."""
-    if isinstance(question, (Noul, Choice, Score, Box)):
-        return question.model_dump(mode="json")
-    return dict(question)
+def _portable_question(
+    decision: NoulDecision | ChoiceDecision | ScoreDecision | BoxDecision,
+) -> PortableQuestion:
+    if isinstance(decision, NoulDecision):
+        return NoulQuestion(instructions=decision.question, true=decision.true, false=decision.false)
+    if isinstance(decision, ChoiceDecision):
+        return ChoiceQuestion(instructions=decision.question, criteria=dict(decision.options))
+    if isinstance(decision, ScoreDecision):
+        return ScoreQuestion(instructions=decision.question, criteria=tuple(decision.levels))
+    if isinstance(decision, BoxDecision):
+        return BoxQuestion(instructions=decision.question)
+    raise TypeError(f"Unsupported decision type: {type(decision).__name__}")
 
 
-def validate_runtime_decision(decision: Decision) -> Decision:
+def _compile_questions(decision: Decision) -> dict[str, PortableQuestion]:
+    if isinstance(decision, BundleDecision):
+        return {name: _portable_question(child) for name, child in decision.questions.items()}
+    return {"answer": _portable_question(decision)}
+
+
+def validate_runtime_decision(
+    decision: Decision,
+    *,
+    content_validator: Callable[[Any], bool] | None = None,
+) -> Decision:
     """Validate an in-memory decision without creating a client or making a request.
 
-    Dynamic declarations share the same question builders and basic invariants as
+    Dynamic declarations share the same JSON-content and cardinality validation as
     named contracts, but bundle children cannot define their own model override.
     """
+    validate_content = content_validator or (lambda value: _is_json_content(value, allow_none=True))
     if isinstance(decision, BundleDecision):
         if not isinstance(decision.name, str) or not decision.name.strip():
             raise ValueError("bundle decision name must be a nonempty string")
@@ -169,36 +136,39 @@ def validate_runtime_decision(decision: Decision) -> Decision:
                 raise ValueError(f"bundle question key {name!r} must match child decision name {child.name!r}")
             if child.model is not None:
                 raise ValueError("child model overrides are not allowed in a bundle")
-            _validate_runtime_primitive(child)
+            _validate_runtime_primitive(child, validate_content)
         return decision
     if not isinstance(decision, (NoulDecision, ChoiceDecision, ScoreDecision, BoxDecision)):
         raise TypeError(f"unsupported decision type: {type(decision).__name__}")
-    _validate_runtime_primitive(decision)
+    _validate_runtime_primitive(decision, validate_content)
     return decision
 
 
-def _validate_runtime_primitive(decision: NoulDecision | ChoiceDecision | ScoreDecision | BoxDecision) -> None:
+def _validate_runtime_primitive(
+    decision: NoulDecision | ChoiceDecision | ScoreDecision | BoxDecision,
+    content_validator: Callable[[Any], bool],
+) -> None:
     if not isinstance(decision.name, str) or not decision.name.strip():
         raise ValueError("decision name must be a nonempty string")
-    if not _is_json_content(decision.question):
-        raise ValueError("decision question must be JSON-compatible string, object, or array content")
+    if not content_validator(decision.question):
+        raise ValueError("decision question must be JSON-compatible string, object, array content, or None")
     if decision.model is not None and (not isinstance(decision.model, str) or not decision.model.strip()):
         raise ValueError("decision model must be a nonempty string or None")
     if isinstance(decision, NoulDecision):
-        if not _is_json_content(decision.true, allow_none=True):
+        if not content_validator(decision.true):
             raise ValueError("decision true criterion must be JSON-compatible content or None")
-        if not _is_json_content(decision.false, allow_none=True):
+        if not content_validator(decision.false):
             raise ValueError("decision false criterion must be JSON-compatible content or None")
     elif isinstance(decision, ChoiceDecision):
+        validate_choice_criteria(decision.options)
         for description in decision.options.values():
-            if not _is_json_content(description, allow_none=True):
+            if not content_validator(description):
                 raise ValueError("decision option descriptions must be JSON-compatible content or None")
     elif isinstance(decision, ScoreDecision):
+        validate_score_levels(decision.levels)
         for level in decision.levels:
-            if not _is_json_content(level):
-                raise ValueError("decision score levels must be JSON-compatible content")
-    # Constructing the SDK question performs primitive-specific schema checks locally.
-    build_question(decision)
+            if not content_validator(level):
+                raise ValueError("decision score levels must be JSON-compatible content or None")
 
 
 def compile_decision(
@@ -239,7 +209,7 @@ def compile_decision(
         name=name,
         kind=kind,
         state=state,
-        questions=build_decision_questions(decision),
+        questions=_compile_questions(decision),
         model=effective_model,
         config_path=path,
         schema=1,

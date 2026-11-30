@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
 
 from typer.testing import CliRunner
-from typesafe_sdk import Box
 
-from pyjev import BoxDecision, compile_decision
+from pyjev import BoxDecision, BoxQuestion, ChoiceQuestion, NoulQuestion, ScoreQuestion, compile_decision
 from pyjev.cli import app
 
 runner = CliRunner()
@@ -110,6 +110,7 @@ image = "photo"
     )
 
     choice = compile_decision("route", state="ticket", config=path)
+    assert isinstance(choice.questions["answer"], ChoiceQuestion)
     assert choice.to_dict()["request"]["questions"]["answer"] == {
         "type": "choice",
         "instructions": {"task": "Route", "fields": ["subject", "body"]},
@@ -117,11 +118,50 @@ image = "photo"
     }
 
     box = compile_decision("find-mug", state={"photo": "local placeholder"}, config=path)
-    assert isinstance(box.questions["answer"], Box)
+    assert isinstance(box.questions["answer"], BoxQuestion)
     assert box.to_dict()["request"]["questions"]["answer"] == {
         "type": "box",
         "instructions": {"target": "mug", "image": "photo"},
     }
+
+
+def test_compile_returns_portable_question_objects_for_every_primitive(tmp_path: Path) -> None:
+    path = tmp_path / ".pyjev.toml"
+    path.write_text(
+        """[decision.noul]
+type = "noul"
+question = { task = "detect" }
+true = { definition = "positive" }
+false = { definition = "negative" }
+
+[decision.choice]
+type = "choice"
+question = "route"
+[decision.choice.options]
+billing = { covers = ["refund"] }
+engineering = "bugs"
+
+[decision.score]
+type = "score"
+question = { task = "rate" }
+levels = ["low", { label = "high" }]
+
+[decision.box]
+type = "box"
+question = ["find", "object"]
+""",
+        encoding="utf-8",
+    )
+
+    expected = {
+        "noul": NoulQuestion,
+        "choice": ChoiceQuestion,
+        "score": ScoreQuestion,
+        "box": BoxQuestion,
+    }
+    for name, question_type in expected.items():
+        compiled = compile_decision(name, state={"sample": True}, config=path)
+        assert isinstance(compiled.questions["answer"], question_type)
 
 
 def test_runtime_decision_validation_accepts_structured_box() -> None:
@@ -129,3 +169,28 @@ def test_runtime_decision_validation_accepts_structured_box() -> None:
 
     decision = BoxDecision("find-mug", {"target": "mug", "image": "photo"})
     assert validate_runtime_decision(decision) is decision
+
+
+def test_compile_missing_question_as_null_instructions(tmp_path: Path) -> None:
+    path = tmp_path / ".pyjev.toml"
+    path.write_text(
+        "[decision.no-instructions]\ntype='noul'\ntrue={definition='positive'}\n",
+        encoding="utf-8",
+    )
+
+    compiled = compile_decision("no-instructions", state={"example": True}, config=path)
+    question = compiled.to_dict()["request"]["questions"]["answer"]
+
+    assert question["type"] == "noul"
+    assert "instructions" not in question
+    assert question.get("instructions") is None
+    assert question["criteria"] == {"true": {"definition": "positive"}, "false": None}
+
+
+def test_compile_module_does_not_import_provider_sdk() -> None:
+    source = Path(__file__).parents[1] / "pyjev" / "compile.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    imports = [node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module is not None]
+    imports.extend(alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names)
+
+    assert not any(name == "typesafe_sdk" or name.startswith("providers") for name in imports)

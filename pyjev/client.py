@@ -1,141 +1,60 @@
-"""Thin Python convenience API over TypeSafe's official SDK."""
+"""Thin Python convenience API over the provider-neutral decision engines."""
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
-from pathlib import Path
+from dataclasses import fields, is_dataclass
 from types import TracebackType
-from typing import Any, Literal, overload
+from typing import Any
 
-from typesafe_sdk import Asset, AsyncTypeSafeClient, Box, Content, Question, TypeSafeClient
+from typesafe_sdk import Asset, AsyncTypeSafeClient, Content, Image, Question, TypeSafeClient
 
-from .compile import (
-    build_box,
-    build_choice,
-    build_decision_questions,
-    build_noul,
-    build_score,
-    validate_runtime_decision,
-)
-from .credentials import get_api_key
-from .decisions import (
-    BoxDecision,
-    BundleDecision,
-    ChoiceDecision,
-    Decision,
-    NoulDecision,
-    PrimitiveDecision,
-    ScoreDecision,
-    load_decision,
-)
-from .results import BoxResult, BundleResult, ChoiceResult, NoulResult, PrimitiveResult, ScoreResult
-
-_IMAGE_HEADERS = {"TypeSafe-Danger-Zone-Images": "true"}
+from .compile import _compile_questions, validate_runtime_decision
+from .decisions import BundleDecision, Decision
+from .engine import AsyncDecisionEngine, DecisionEngine
+from .providers.typesafe import AsyncTypeSafeAdapter, TypeSafeAdapter
+from .results import BoxResult, BundleResult, ChoiceResult, NoulResult, ScoreResult
 
 
-def _request_id(response: Any) -> str | None:
-    """Read the SDK's public request-id property when a response has one."""
-    try:
-        value = response.request_id
-    except Exception:  # SDK response fakes and non-HTTP responses may omit metadata.
-        return None
-    return value if isinstance(value, str) else None
-
-
-def _usage(response: Any) -> dict[str, Any]:
-    return response.usage.model_dump(mode="json")
-
-
-def _uses_box(decision: Decision) -> bool:
-    if isinstance(decision, BoxDecision):
+def _contains_sdk_image(value: Any) -> bool:
+    if isinstance(value, Image):
         return True
-    if isinstance(decision, BundleDecision):
-        return any(isinstance(child, BoxDecision) for child in decision.questions.values())
+    if isinstance(value, Mapping):
+        return any(_contains_sdk_image(key) or _contains_sdk_image(item) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_sdk_image(item) for item in value)
+    if is_dataclass(value):
+        return any(_contains_sdk_image(getattr(value, field.name)) for field in fields(value))
     return False
 
 
-def _is_box_question(question: Question) -> bool:
-    return isinstance(question, Box) or (isinstance(question, Mapping) and question.get("type") == "box")
+def _replace_sdk_images(value: Any) -> Any:
+    if isinstance(value, Image):
+        return "<pyjev-image>"
+    if isinstance(value, Mapping):
+        return {key: _replace_sdk_images(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_replace_sdk_images(item) for item in value]
+    return value
 
 
-@overload
-@overload
-def _primitive_result(response: Any, name: str, decision: NoulDecision | Literal["noul"]) -> NoulResult: ...
+def _legacy_content_validator(value: Any) -> bool:
+    if value is None or isinstance(value, Image):
+        return True
+    if isinstance(value, str):
+        return bool(value.strip())
+    if not isinstance(value, (Mapping, list)):
+        return False
+    try:
+        json.dumps(_replace_sdk_images(value), allow_nan=False)
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
-@overload
-def _primitive_result(response: Any, name: str, decision: ChoiceDecision | Literal["choice"]) -> ChoiceResult: ...
-
-
-@overload
-def _primitive_result(response: Any, name: str, decision: ScoreDecision | Literal["score"]) -> ScoreResult: ...
-
-
-@overload
-def _primitive_result(response: Any, name: str, decision: BoxDecision | Literal["box"]) -> BoxResult: ...
-
-
-def _primitive_result(
-    response: Any,
-    name: str,
-    decision: PrimitiveDecision | Literal["noul", "choice", "score", "box"],
-) -> PrimitiveResult:
-    request_id = _request_id(response)
-    kind = decision if isinstance(decision, str) else type(decision)
-    if kind in ("noul", NoulDecision):
-        answer = response.nouls[name]
-        return NoulResult(
-            value=answer.noul,
-            model=response.model,
-            usage=_usage(response),
-            raw=answer.model_dump(mode="json"),
-            request_id=request_id,
-        )
-    if kind in ("choice", ChoiceDecision):
-        answer = response.choices[name]
-        return ChoiceResult(
-            value=answer.choice,
-            confidence=answer.confidence,
-            probabilities=dict(answer.probabilities),
-            model=response.model,
-            usage=_usage(response),
-            raw=answer.model_dump(mode="json"),
-            request_id=request_id,
-        )
-    if kind in ("box", BoxDecision):
-        answer = response.boxes[name]
-        return BoxResult(
-            value={
-                "top": answer.box.top,
-                "bottom": answer.box.bottom,
-                "left": answer.box.left,
-                "right": answer.box.right,
-            },
-            confidence=answer.confidence,
-            model=response.model,
-            usage=_usage(response),
-            raw=answer.model_dump(mode="json"),
-            request_id=request_id,
-        )
-    answer = response.scores[name]
-    return ScoreResult(
-        value=answer.score,
-        confidence=answer.confidence,
-        probabilities=dict(answer.probabilities),
-        legend=dict(answer.legend),
-        model=response.model,
-        usage=_usage(response),
-        raw=answer.model_dump(mode="json"),
-        request_id=request_id,
-    )
-
-
-class Jev:
-    """Convenience client for common Jev decisions.
-
-    `Jev` deliberately delegates transport, retries, validation, and API semantics to
-    `typesafe-sdk`. It only adds ergonomic request construction and result wrappers.
-    """
+class Jev(DecisionEngine):
+    """Compatibility facade retaining the TypeSafe ``Jev`` interface."""
 
     def __init__(
         self,
@@ -146,18 +65,11 @@ class Jev:
         images: bool = False,
         client: TypeSafeClient | None = None,
     ) -> None:
-        """Create a client or wrap a caller-owned SDK client.
-
-        An injected client cannot be combined with `api_key`, `model`, or `timeout`,
-        and is never closed by :meth:`close`.
-        """
-        if client is not None and any(value is not None for value in (api_key, model, timeout)):
-            raise ValueError("api_key, model, and timeout cannot be used with an injected client")
-        self._owns_client = client is None
+        adapter = TypeSafeAdapter(api_key=api_key, model=model, timeout=timeout, images=images, client=client)
+        super().__init__(provider=adapter)
+        self._adapter = adapter
+        self._owns_provider = True
         self._images = images
-        self._client = (
-            client if client is not None else TypeSafeClient(api_key=get_api_key(api_key), model=model, timeout=timeout)
-        )
 
     def _system_one(
         self,
@@ -167,21 +79,15 @@ class Jev:
         model: str | None,
         assets: Mapping[str, Asset] | None = None,
     ) -> Any:
-        kwargs: dict[str, Any] = {"state": state, "questions": questions, "model": model}
-        if assets is not None:
-            kwargs["assets"] = assets
-        if self._images:
-            kwargs["extra_headers"] = _IMAGE_HEADERS
-        return self._client.system_one(**kwargs)
+        return self._adapter.system_one(state=state, questions=questions, model=model, assets=assets)
 
     def _require_box_images_enabled(self) -> None:
-        if not self._images:
-            raise ValueError("Box questions require Jev(images=True).")
+        self._adapter.require_box_images_enabled("Jev")
 
     @property
     def client(self) -> TypeSafeClient:
-        """Return the underlying SDK client."""
-        return self._client
+        """Return the underlying TypeSafe SDK client."""
+        return self._adapter.client
 
     def ask(
         self,
@@ -196,25 +102,6 @@ class Jev:
         """Alias for :meth:`noul`."""
         return self.noul(question, state=state, true=true, false=false, model=model, assets=assets)
 
-    def noul(
-        self,
-        question: Content,
-        *,
-        state: Content,
-        true: Content | None = None,
-        false: Content | None = None,
-        model: str | None = None,
-        assets: Mapping[str, Asset] | None = None,
-    ) -> NoulResult:
-        """Evaluate a yes/no question and preserve the probability of true."""
-        response = self._system_one(
-            state=state,
-            questions={"answer": build_noul(question, true=true, false=false)},
-            model=model,
-            assets=assets,
-        )
-        return _primitive_result(response, "answer", "noul")
-
     def choice(
         self,
         question: Content,
@@ -224,52 +111,8 @@ class Jev:
         model: str | None = None,
         assets: Mapping[str, Asset] | None = None,
     ) -> ChoiceResult:
-        """Evaluate a closed-set Choice question."""
         criteria = dict(choices) if isinstance(choices, Mapping) else {label: None for label in choices}
-        response = self._system_one(
-            state=state,
-            questions={"answer": build_choice(question, criteria)},
-            model=model,
-            assets=assets,
-        )
-        return _primitive_result(response, "answer", "choice")
-
-    def score(
-        self,
-        question: Content,
-        *,
-        state: Content,
-        levels: Sequence[Content],
-        model: str | None = None,
-        assets: Mapping[str, Asset] | None = None,
-    ) -> ScoreResult:
-        """Evaluate state against an ordered Score rubric."""
-        values = list(levels)
-        response = self._system_one(
-            state=state,
-            questions={"answer": build_score(question, values)},
-            model=model,
-            assets=assets,
-        )
-        return _primitive_result(response, "answer", "score")
-
-    def box(
-        self,
-        question: Content | None,
-        *,
-        state: Content,
-        model: str | None = None,
-        assets: Mapping[str, Asset] | None = None,
-    ) -> BoxResult:
-        """Locate one target in image content using the experimental Box primitive."""
-        self._require_box_images_enabled()
-        response = self._system_one(
-            state=state,
-            questions={"answer": build_box(question)},
-            model=model,
-            assets=assets,
-        )
-        return _primitive_result(response, "answer", "box")
+        return super().choice(question, state=state, choices=criteria, model=model, assets=assets)
 
     def evaluate(
         self,
@@ -279,42 +122,17 @@ class Jev:
         model: str | None = None,
         assets: Mapping[str, Asset] | None = None,
     ) -> NoulResult | ChoiceResult | ScoreResult | BoxResult | BundleResult:
-        """Evaluate a validated in-memory typed decision declaration.
-
-        An explicit ``model`` overrides the declaration's model. A bundle is sent
-        in one SDK request and each child is returned as its normal typed result.
-        Decision construction and this method's local validation do not resolve
-        credentials; only the call to the underlying SDK performs I/O.
-        """
-        if _uses_box(decision):
-            self._require_box_images_enabled()
-        validate_runtime_decision(decision)
-        effective_model = model if model is not None else decision.model
-        questions = build_decision_questions(decision)
-        response = self._system_one(state=state, questions=questions, model=effective_model, assets=assets)
-        if isinstance(decision, BundleDecision):
-            answers = {name: _primitive_result(response, name, child) for name, child in decision.questions.items()}
-            return BundleResult(
-                answers=answers,
-                model=response.model,
-                usage=_usage(response),
-                raw=response.model_dump(mode="json"),
-                request_id=_request_id(response),
-            )
-        return _primitive_result(response, "answer", decision)
-
-    def decide(
-        self,
-        name: str,
-        *,
-        state: Content,
-        config: str | Path | None = None,
-        model: str | None = None,
-        assets: Mapping[str, Asset] | None = None,
-    ) -> NoulResult | ChoiceResult | ScoreResult | BoxResult | BundleResult:
-        """Evaluate a named primitive or bundle decision from TOML."""
-        decision = load_decision(name, config)
-        return self.evaluate(decision, state=state, model=model, assets=assets)
+        self._adapter.require_decision_images(decision, "Jev")
+        if not _contains_sdk_image(decision):
+            return super().evaluate(decision, state=state, model=model, assets=assets)
+        validate_runtime_decision(decision, content_validator=_legacy_content_validator)
+        response = self._execute(
+            state,
+            _compile_questions(decision),
+            model=self._effective_model(model, decision.model),
+            assets=assets,
+        )
+        return self._result(response, decision)
 
     def _bundle(
         self,
@@ -324,16 +142,9 @@ class Jev:
         model: str | None,
         assets: Mapping[str, Asset] | None = None,
     ) -> BundleResult:
-        questions = build_decision_questions(decision)
-        response = self._system_one(state=state, questions=questions, model=model, assets=assets)
-        answers = {name: _primitive_result(response, name, child) for name, child in decision.questions.items()}
-        return BundleResult(
-            answers=answers,
-            model=response.model,
-            usage=_usage(response),
-            raw=response.model_dump(mode="json"),
-            request_id=_request_id(response),
-        )
+        result = self.evaluate(decision, state=state, model=model, assets=assets)
+        assert isinstance(result, BundleResult)
+        return result
 
     def run(
         self,
@@ -343,28 +154,18 @@ class Jev:
         model: str | None = None,
         assets: Mapping[str, Asset] | None = None,
     ) -> dict[str, Any]:
-        """Evaluate several independent SDK questions in one request."""
-        if any(_is_box_question(question) for question in questions.values()):
-            self._require_box_images_enabled()
+        """Evaluate SDK questions while preserving the historical raw response."""
+        self._adapter.require_question_images(questions, "Jev")
         response = self._system_one(state=state, questions=questions, model=model, assets=assets)
-        return response.model_dump(mode="json")
-
-    def models(self) -> list[dict[str, Any]]:
-        """List models using the underlying SDK client."""
-        response = self._client.models.list()
-        return [model.model_dump(mode="json") for model in response.models]
+        return self._adapter.dump_response(response)
 
     def auth_test(self) -> NoulResult:
         """Perform one minimal official-SDK request to verify authentication."""
-        return self.noul(
-            "Is this an authentication test?",
-            state="authentication test",
-        )
+        return self.noul("Is this an authentication test?", state="authentication test")
 
     def close(self) -> None:
-        """Close only a client created by this instance."""
-        if self._owns_client:
-            self._client.close()
+        """Close only a TypeSafe client created by this instance."""
+        super().close()
 
     def __enter__(self) -> Jev:
         return self
@@ -378,8 +179,8 @@ class Jev:
         self.close()
 
 
-class AsyncJev:
-    """Native async counterpart to :class:`Jev` using the SDK async client."""
+class AsyncJev(AsyncDecisionEngine):
+    """Native async compatibility facade retaining the ``AsyncJev`` interface."""
 
     def __init__(
         self,
@@ -390,16 +191,11 @@ class AsyncJev:
         images: bool = False,
         client: AsyncTypeSafeClient | None = None,
     ) -> None:
-        """Create an async client without simulating async over synchronous I/O."""
-        if client is not None and any(value is not None for value in (api_key, model, timeout)):
-            raise ValueError("api_key, model, and timeout cannot be used with an injected client")
-        self._owns_client = client is None
+        adapter = AsyncTypeSafeAdapter(api_key=api_key, model=model, timeout=timeout, images=images, client=client)
+        super().__init__(provider=adapter)
+        self._adapter = adapter
+        self._owns_provider = True
         self._images = images
-        self._client = (
-            client
-            if client is not None
-            else AsyncTypeSafeClient(api_key=get_api_key(api_key), model=model, timeout=timeout)
-        )
 
     async def _system_one(
         self,
@@ -409,21 +205,15 @@ class AsyncJev:
         model: str | None,
         assets: Mapping[str, Asset] | None = None,
     ) -> Any:
-        kwargs: dict[str, Any] = {"state": state, "questions": questions, "model": model}
-        if assets is not None:
-            kwargs["assets"] = assets
-        if self._images:
-            kwargs["extra_headers"] = _IMAGE_HEADERS
-        return await self._client.system_one(**kwargs)
+        return await self._adapter.system_one(state=state, questions=questions, model=model, assets=assets)
 
     def _require_box_images_enabled(self) -> None:
-        if not self._images:
-            raise ValueError("Box questions require AsyncJev(images=True).")
+        self._adapter.require_box_images_enabled("AsyncJev")
 
     @property
     def client(self) -> AsyncTypeSafeClient:
         """Return the underlying native async SDK client."""
-        return self._client
+        return self._adapter.client
 
     async def ask(
         self,
@@ -438,25 +228,6 @@ class AsyncJev:
         """Async alias for :meth:`noul`."""
         return await self.noul(question, state=state, true=true, false=false, model=model, assets=assets)
 
-    async def noul(
-        self,
-        question: Content,
-        *,
-        state: Content,
-        true: Content | None = None,
-        false: Content | None = None,
-        model: str | None = None,
-        assets: Mapping[str, Asset] | None = None,
-    ) -> NoulResult:
-        """Evaluate Noul through the native async SDK client."""
-        response = await self._system_one(
-            state=state,
-            questions={"answer": build_noul(question, true=true, false=false)},
-            model=model,
-            assets=assets,
-        )
-        return _primitive_result(response, "answer", "noul")
-
     async def choice(
         self,
         question: Content,
@@ -466,52 +237,8 @@ class AsyncJev:
         model: str | None = None,
         assets: Mapping[str, Asset] | None = None,
     ) -> ChoiceResult:
-        """Evaluate Choice through the native async SDK client."""
         criteria = dict(choices) if isinstance(choices, Mapping) else {label: None for label in choices}
-        response = await self._system_one(
-            state=state,
-            questions={"answer": build_choice(question, criteria)},
-            model=model,
-            assets=assets,
-        )
-        return _primitive_result(response, "answer", "choice")
-
-    async def score(
-        self,
-        question: Content,
-        *,
-        state: Content,
-        levels: Sequence[Content],
-        model: str | None = None,
-        assets: Mapping[str, Asset] | None = None,
-    ) -> ScoreResult:
-        """Evaluate Score through the native async SDK client."""
-        values = list(levels)
-        response = await self._system_one(
-            state=state,
-            questions={"answer": build_score(question, values)},
-            model=model,
-            assets=assets,
-        )
-        return _primitive_result(response, "answer", "score")
-
-    async def box(
-        self,
-        question: Content | None,
-        *,
-        state: Content,
-        model: str | None = None,
-        assets: Mapping[str, Asset] | None = None,
-    ) -> BoxResult:
-        """Locate one target in image content using the native async Box primitive."""
-        self._require_box_images_enabled()
-        response = await self._system_one(
-            state=state,
-            questions={"answer": build_box(question)},
-            model=model,
-            assets=assets,
-        )
-        return _primitive_result(response, "answer", "box")
+        return await super().choice(question, state=state, choices=criteria, model=model, assets=assets)
 
     async def evaluate(
         self,
@@ -521,40 +248,29 @@ class AsyncJev:
         model: str | None = None,
         assets: Mapping[str, Asset] | None = None,
     ) -> NoulResult | ChoiceResult | ScoreResult | BoxResult | BundleResult:
-        """Evaluate an in-memory decision using the native async SDK client.
+        self._adapter.require_decision_images(decision, "AsyncJev")
+        if not _contains_sdk_image(decision):
+            return await super().evaluate(decision, state=state, model=model, assets=assets)
+        validate_runtime_decision(decision, content_validator=_legacy_content_validator)
+        response = await self._execute(
+            state,
+            _compile_questions(decision),
+            model=self._effective_model(model, decision.model),
+            assets=assets,
+        )
+        return self._result(response, decision)
 
-        An explicit ``model`` overrides the declaration's model. Independent bundle
-        questions share one SDK request and retain their primitive result types.
-        """
-        if _uses_box(decision):
-            self._require_box_images_enabled()
-        validate_runtime_decision(decision)
-        effective_model = model if model is not None else decision.model
-        questions = build_decision_questions(decision)
-        response = await self._system_one(state=state, questions=questions, model=effective_model, assets=assets)
-        if isinstance(decision, BundleDecision):
-            answers = {name: _primitive_result(response, name, child) for name, child in decision.questions.items()}
-            return BundleResult(
-                answers=answers,
-                model=response.model,
-                usage=_usage(response),
-                raw=response.model_dump(mode="json"),
-                request_id=_request_id(response),
-            )
-        return _primitive_result(response, "answer", decision)
-
-    async def decide(
+    async def _bundle(
         self,
-        name: str,
+        decision: BundleDecision,
         *,
         state: Content,
-        config: str | Path | None = None,
-        model: str | None = None,
+        model: str | None,
         assets: Mapping[str, Asset] | None = None,
-    ) -> NoulResult | ChoiceResult | ScoreResult | BoxResult | BundleResult:
-        """Evaluate a named primitive or bundle asynchronously."""
-        decision = load_decision(name, config)
-        return await self.evaluate(decision, state=state, model=model, assets=assets)
+    ) -> BundleResult:
+        result = await self.evaluate(decision, state=state, model=model, assets=assets)
+        assert isinstance(result, BundleResult)
+        return result
 
     async def run(
         self,
@@ -564,21 +280,18 @@ class AsyncJev:
         model: str | None = None,
         assets: Mapping[str, Asset] | None = None,
     ) -> dict[str, Any]:
-        """Evaluate several SDK questions asynchronously in one request."""
-        if any(_is_box_question(question) for question in questions.values()):
-            self._require_box_images_enabled()
+        """Evaluate SDK questions asynchronously with the historical raw response."""
+        self._adapter.require_question_images(questions, "AsyncJev")
         response = await self._system_one(state=state, questions=questions, model=model, assets=assets)
-        return response.model_dump(mode="json")
+        return self._adapter.dump_response(response)
 
-    async def models(self) -> list[dict[str, Any]]:
-        """List models through the native async SDK client."""
-        response = await self._client.models.list()
-        return [model.model_dump(mode="json") for model in response.models]
+    async def auth_test(self) -> NoulResult:
+        """Perform one minimal async SDK request to verify authentication."""
+        return await self.noul("Is this an authentication test?", state="authentication test")
 
     async def close(self) -> None:
-        """Close only a client created by this instance."""
-        if self._owns_client:
-            await self._client.aclose()
+        """Close only an async TypeSafe client created by this instance."""
+        await super().close()
 
     async def __aenter__(self) -> AsyncJev:
         return self

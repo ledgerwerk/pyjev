@@ -11,6 +11,7 @@ from pyjev.decisions import (
     NoulDecision,
     ScoreDecision,
     decision_spec_fingerprint,
+    decision_to_dict,
     find_config,
     load_config,
     load_decision,
@@ -127,7 +128,7 @@ def test_missing_schema_is_implicit_schema_one(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "text",
     [
-        "[pyjev]\nschema = 2\n[decision.one]\ntype='noul'\nquestion='One'\n",
+        "[pyjev]\nschema = 3\n[decision.one]\ntype='noul'\nquestion='One'\n",
         "[pyjev]\nschema = '1'\n[decision.one]\ntype='noul'\nquestion='One'\n",
         "[pyjev]\nunknown = true\n[decision.one]\ntype='noul'\nquestion='One'\n",
     ],
@@ -251,4 +252,28 @@ def test_score_level_order_changes_fingerprint(tmp_path: Path) -> None:
     )
     assert decision_spec_fingerprint(load_decision("rate", first)) != decision_spec_fingerprint(
         load_decision("rate", second)
+    )
+
+
+def test_missing_instructions_and_null_entries_remain_semantic_content(tmp_path: Path) -> None:
+    config = write_config(
+        tmp_path,
+        "[decision.no-instructions]\ntype='noul'\ntrue={definition='positive'}\n",
+    )
+    noul = load_decision("no-instructions", config)
+
+    assert noul.question is None
+    assert decision_to_dict(noul) == {
+        "name": "no-instructions",
+        "type": "noul",
+        "question": None,
+        "true": {"definition": "positive"},
+    }
+
+    choice = ChoiceDecision("route", None, {"no-value": None, "structured": {"covers": ["refund"]}})
+    score = ScoreDecision("urgency", None, ("normal", None))
+    assert decision_to_dict(choice)["options"]["no-value"] is None
+    assert decision_to_dict(score)["levels"] == ["normal", None]
+    assert decision_spec_fingerprint(choice) != decision_spec_fingerprint(
+        ChoiceDecision("route", None, {"no-value": "description", "structured": {"covers": ["refund"]}})
     )

@@ -254,3 +254,22 @@ def test_sync_structured_noul_and_score_content_is_preserved() -> None:
     assert noul_sdk.criteria == {"true": true, "false": false}
     assert score_sdk.instructions == score_question
     assert score_sdk.criteria == levels
+
+
+def test_sync_nullable_structured_entries_survive_provider_adapter() -> None:
+    client = FakeClient()
+    jev = Jev(client=_as_client(client))
+    noul = NoulDecision("check", None, true=None, false={"definition": "negative"})
+    choice = ChoiceDecision("route", None, {"none": None, "billing": {"covers": ["refund"]}})
+    score = ScoreDecision("urgency", None, ("normal", None))
+
+    for decision in (noul, choice, score):
+        jev.evaluate(decision, state={"ticket": "details"})
+
+    noul_sdk, choice_sdk, score_sdk = (call[1]["answer"] for call in client.calls)
+    assert noul_sdk.instructions is None
+    assert noul_sdk.criteria == {"true": None, "false": {"definition": "negative"}}
+    assert choice_sdk.instructions is None
+    assert choice_sdk.criteria == {"none": None, "billing": {"covers": ["refund"]}}
+    assert score_sdk.instructions is None
+    assert score_sdk.criteria == ["normal", None]

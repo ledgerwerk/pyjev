@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeAlias
 
-from typesafe_sdk import JSONContent
+from .content import Entry
+from .providers.profiles import (
+    BUILTIN_PROVIDER_PROFILES,
+    SYSTEM_ONE_CAPABILITIES,
+    TYPESAFE_CAPABILITIES,
+    ProviderConfigError,
+    ProviderProfile,
+)
 
 
 class DecisionConfigError(ValueError):
@@ -26,9 +34,9 @@ class NoulDecision:
     """A named yes/no probability declaration."""
 
     name: str
-    question: JSONContent
-    true: JSONContent | None = None
-    false: JSONContent | None = None
+    question: Entry
+    true: Entry = None
+    false: Entry = None
     model: str | None = None
 
 
@@ -37,8 +45,8 @@ class ChoiceDecision:
     """A named closed-set Choice declaration."""
 
     name: str
-    question: JSONContent
-    options: dict[str, JSONContent | None]
+    question: Entry
+    options: dict[str, Entry]
     model: str | None = None
 
 
@@ -47,8 +55,8 @@ class ScoreDecision:
     """A named ordered Score declaration."""
 
     name: str
-    question: JSONContent
-    levels: tuple[JSONContent, ...]
+    question: Entry
+    levels: tuple[Entry, ...]
     model: str | None = None
 
 
@@ -57,7 +65,7 @@ class BoxDecision:
     """A named image localization declaration."""
 
     name: str
-    question: JSONContent
+    question: Entry
     model: str | None = None
 
 
@@ -77,12 +85,38 @@ Decision: TypeAlias = PrimitiveDecision | BundleDecision
 
 
 @dataclass(frozen=True, slots=True)
+class StateContract:
+    state_schema: Path | dict[str, Any] | None = None
+    state_include: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionBinding:
+    provider: str | None = None
+    model: str | None = None
+    policy: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class NamedPolicy:
+    type: str
+    minimum: float | None = None
+    at_least: float | None = None
+    at_most: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class DecisionConfig:
     """Validated decision configuration and its effective schema version."""
 
     path: Path
     schema: int
     decisions: dict[str, Decision]
+    providers: dict[str, ProviderProfile] = field(default_factory=dict)
+    default_provider: str | None = None
+    execution_bindings: dict[str, ExecutionBinding] = field(default_factory=dict)
+    state_contracts: dict[str, StateContract] = field(default_factory=dict)
+    policies: dict[str, NamedPolicy] = field(default_factory=dict)
 
 
 def find_config(
@@ -143,7 +177,7 @@ def _json_content(
     field: str,
     *,
     allow_none: bool = False,
-) -> JSONContent | None:
+) -> Entry:
     if not _is_json_content(value, allow_none=allow_none):
         raise _error(path, name, field, "must be JSON-compatible string, object, or array content")
     return value
@@ -155,10 +189,8 @@ def _require_table(value: Any, path: Path, name: str | None, field: str) -> dict
     return value
 
 
-def _question(table: dict[str, Any], path: Path, name: str) -> JSONContent:
-    value = _json_content(table.get("question"), path, name, "question")
-    assert value is not None
-    return value
+def _question(table: dict[str, Any], path: Path, name: str) -> Entry:
+    return _json_content(table.get("question"), path, name, "question", allow_none=True)
 
 
 def _model(table: dict[str, Any], path: Path, name: str) -> str | None:
@@ -176,19 +208,28 @@ def _check_fields(table: dict[str, Any], allowed: set[str], path: Path, name: st
         raise _error(path, name, unknown[0], "unknown field")
 
 
-def _parse_primitive(name: str, table: dict[str, Any], path: Path, *, allow_model: bool = True) -> PrimitiveDecision:
+def _parse_primitive(
+    name: str,
+    table: dict[str, Any],
+    path: Path,
+    *,
+    allow_model: bool = True,
+    schema2: bool = False,
+) -> PrimitiveDecision:
     kind = table.get("type")
-    if kind not in {"noul", "choice", "score", "box"}:
+    if not isinstance(kind, str) or kind not in {"noul", "choice", "score", "box"}:
         raise _error(path, name, "type", "must be exactly noul, choice, score, or box")
     if not allow_model and "model" in table:
         raise _error(path, name, "model", "child model overrides are not allowed in a bundle")
     question = _question(table, path, name)
     model = _model(table, path, name) if allow_model else None
+    schema2_fields = {"provider", "policy", "state_schema", "state_include"} if schema2 and allow_model else set()
 
     if kind == "box":
         allowed = {"type", "question"}
         if allow_model:
             allowed.add("model")
+        allowed.update(schema2_fields)
         _check_fields(table, allowed, path, name)
         return BoxDecision(name=name, question=question, model=model)
 
@@ -196,6 +237,7 @@ def _parse_primitive(name: str, table: dict[str, Any], path: Path, *, allow_mode
         allowed = {"type", "question", "true", "false"}
         if allow_model:
             allowed.add("model")
+        allowed.update(schema2_fields)
         _check_fields(table, allowed, path, name)
         true = _json_content(table["true"], path, name, "true", allow_none=True) if "true" in table else None
         false = _json_content(table["false"], path, name, "false", allow_none=True) if "false" in table else None
@@ -205,13 +247,14 @@ def _parse_primitive(name: str, table: dict[str, Any], path: Path, *, allow_mode
         allowed = {"type", "question", "options"}
         if allow_model:
             allowed.add("model")
+        allowed.update(schema2_fields)
         _check_fields(table, allowed, path, name)
         options = table.get("options")
         if not isinstance(options, dict):
             raise _error(path, name, "options", "must be a TOML table")
         if not 2 <= len(options) <= 255:
             raise _error(path, name, "options", "must contain between 2 and 255 options")
-        parsed_options: dict[str, JSONContent | None] = {}
+        parsed_options: dict[str, Entry] = {}
         for label, description in options.items():
             if not isinstance(label, str) or not label.strip():
                 raise _error(path, name, "options", "labels must be nonempty strings")
@@ -227,23 +270,28 @@ def _parse_primitive(name: str, table: dict[str, Any], path: Path, *, allow_mode
     allowed = {"type", "question", "levels"}
     if allow_model:
         allowed.add("model")
+    allowed.update(schema2_fields)
     _check_fields(table, allowed, path, name)
     levels = table.get("levels")
     if not isinstance(levels, list):
         raise _error(path, name, "levels", "must be an array")
     if not 2 <= len(levels) <= 10:
         raise _error(path, name, "levels", "must contain between 2 and 10 levels")
-    parsed_levels = tuple(_json_content(level, path, name, f"levels[{index}]") for index, level in enumerate(levels))
+    parsed_levels = tuple(
+        _json_content(level, path, name, f"levels[{index}]", allow_none=True) for index, level in enumerate(levels)
+    )
     return ScoreDecision(name=name, question=question, levels=parsed_levels, model=model)
 
 
-def _parse_decision(name: str, raw: Any, path: Path) -> Decision:
+def _parse_decision(name: str, raw: Any, path: Path, *, schema: int = 1) -> Decision:
     if not isinstance(name, str) or not name.strip():
         raise _error(path, name, "name", "must be a nonempty string")
     table = _require_table(raw, path, name, "decision")
     kind = table.get("type")
+    schema2_fields = {"provider", "policy", "state_schema", "state_include"} if schema == 2 else set()
     if kind == "bundle":
-        _check_fields(table, {"type", "questions", "model"}, path, name)
+        allowed = {"type", "questions", "model"} | schema2_fields
+        _check_fields(table, allowed, path, name)
         raw_questions = table.get("questions")
         if not isinstance(raw_questions, dict) or not raw_questions:
             raise _error(path, name, "questions", "must be a nonempty TOML table")
@@ -252,25 +300,186 @@ def _parse_decision(name: str, raw: Any, path: Path) -> Decision:
             if not isinstance(question_name, str) or not question_name.strip():
                 raise _error(path, name, "questions", "keys must be nonempty strings")
             question_table = _require_table(raw_question, path, f"{name}.{question_name}", "question")
-            questions[question_name] = _parse_primitive(question_name, question_table, path, allow_model=False)
+            questions[question_name] = _parse_primitive(
+                question_name,
+                question_table,
+                path,
+                allow_model=False,
+            )
         return BundleDecision(name=name, questions=questions, model=_model(table, path, name))
-    if kind not in {"noul", "choice", "score", "box"}:
+    if not isinstance(kind, str) or kind not in {"noul", "choice", "score", "box"}:
         raise _error(path, name, "type", "must be exactly noul, choice, score, box, or bundle")
-    return _parse_primitive(name, table, path)
+    return _parse_primitive(name, table, path, schema2=schema == 2)
 
 
-def _schema(document: dict[str, Any], path: Path) -> int:
+def _schema(document: dict[str, Any], path: Path) -> tuple[int, str | None]:
     raw_metadata = document.get("pyjev")
     if raw_metadata is None:
-        return 1
+        return 1, None
     metadata = _require_table(raw_metadata, path, None, "pyjev")
-    _check_fields(metadata, {"schema"}, path, "pyjev")
     value = metadata.get("schema", 1)
     if isinstance(value, bool) or not isinstance(value, int):
         raise _error(path, None, "pyjev.schema", "must be an integer")
-    if value != 1:
-        raise _error(path, None, "pyjev.schema", "unsupported schema; supported schemas: 1")
+    if value not in {1, 2}:
+        raise _error(path, None, "pyjev.schema", "unsupported schema; supported schemas: 1, 2")
+    allowed = {"schema"} if value == 1 else {"schema", "default_provider"}
+    _check_fields(metadata, allowed, path, "pyjev")
+    if value == 1:
+        return 1, None
+    default_provider = metadata.get("default_provider", "typesafe")
+    if not isinstance(default_provider, str) or not default_provider.strip():
+        raise _error(path, None, "pyjev.default_provider", "must be a nonempty provider name")
+    return 2, default_provider
+
+
+def _section_error(path: Path, section: str, name: str, field_name: str, message: str) -> DecisionConfigError:
+    return DecisionConfigError(f"{path}: {section} {name!r}: {field_name}: {message}")
+
+
+def _optional_config_string(
+    value: Any,
+    path: Path,
+    section: str,
+    name: str,
+    field_name: str,
+) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise _section_error(path, section, name, field_name, "must be a nonempty string")
     return value
+
+
+def _parse_provider(name: str, raw: Any, path: Path) -> ProviderProfile:
+    if not isinstance(name, str) or not name.strip():
+        raise _section_error(path, "provider", str(name), "name", "must be a nonempty provider name")
+    if not isinstance(raw, dict):
+        raise _section_error(path, "provider", name, "provider", "expected a TOML table")
+    allowed = {"type", "base_url", "api_key_env", "model"}
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise _section_error(path, "provider", name, unknown[0], "unknown field")
+
+    provider_type = raw.get("type")
+    if not isinstance(provider_type, str) or provider_type not in {"typesafe", "system-one"}:
+        raise _section_error(path, "provider", name, "type", "must be exactly typesafe or system-one")
+    adapter = "typesafe-sdk" if provider_type == "typesafe" else "system-one-sdk"
+    builtins = {profile.name: profile for profile in BUILTIN_PROVIDER_PROFILES}
+    existing = builtins.get(name)
+    if existing is not None and existing.adapter != adapter:
+        existing = None
+
+    base_url = _optional_config_string(
+        raw.get("base_url", existing.base_url if existing is not None else None),
+        path,
+        "provider",
+        name,
+        "base_url",
+    )
+    if adapter == "system-one-sdk" and base_url is None:
+        raise _section_error(path, "provider", name, "base_url", "is required for a System One provider")
+    credential_env = _optional_config_string(
+        raw.get("api_key_env", existing.credential_env if existing is not None else None),
+        path,
+        "provider",
+        name,
+        "api_key_env",
+    )
+    model = _optional_config_string(
+        raw.get("model", existing.default_model if existing is not None else None),
+        path,
+        "provider",
+        name,
+        "model",
+    )
+    if existing is not None:
+        capabilities = existing.capabilities
+    else:
+        capabilities = TYPESAFE_CAPABILITIES if adapter == "typesafe-sdk" else SYSTEM_ONE_CAPABILITIES
+    try:
+        return ProviderProfile(
+            name=name,
+            adapter=adapter,
+            base_url=base_url,
+            credential_env=credential_env,
+            default_model=model,
+            capabilities=capabilities,
+        )
+    except ProviderConfigError as exc:
+        raise _section_error(path, "provider", name, "configuration", str(exc)) from exc
+
+
+def _policy_number(value: Any, path: Path, name: str, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _section_error(path, "policy", name, field_name, "must be a number between 0 and 1")
+    number = float(value)
+    if not math.isfinite(number) or not 0 <= number <= 1:
+        raise _section_error(path, "policy", name, field_name, "must be a finite number between 0 and 1")
+    return number
+
+
+def _parse_policy(name: str, raw: Any, path: Path) -> NamedPolicy:
+    if not isinstance(name, str) or not name.strip():
+        raise _section_error(path, "policy", str(name), "name", "must be a nonempty policy name")
+    if not isinstance(raw, dict):
+        raise _section_error(path, "policy", name, "policy", "expected a TOML table")
+    policy_type = raw.get("type")
+    if policy_type == "confidence":
+        unknown = sorted(set(raw) - {"type", "minimum"})
+        if unknown:
+            raise _section_error(path, "policy", name, unknown[0], "unknown field")
+        if "minimum" not in raw:
+            raise _section_error(path, "policy", name, "minimum", "is required for a confidence policy")
+        return NamedPolicy(type="confidence", minimum=_policy_number(raw["minimum"], path, name, "minimum"))
+    if policy_type == "probability":
+        unknown = sorted(set(raw) - {"type", "at_least", "at_most"})
+        if unknown:
+            raise _section_error(path, "policy", name, unknown[0], "unknown field")
+        fields = [field_name for field_name in ("at_least", "at_most") if field_name in raw]
+        if len(fields) != 1:
+            raise _section_error(
+                path,
+                "policy",
+                name,
+                "type",
+                "probability policy requires exactly one of at_least or at_most",
+            )
+        field_name = fields[0]
+        return NamedPolicy(type="probability", **{field_name: _policy_number(raw[field_name], path, name, field_name)})
+    raise _section_error(path, "policy", name, "type", "must be exactly confidence or probability")
+
+
+def _state_contract(table: dict[str, Any], path: Path, name: str) -> StateContract | None:
+    raw_schema = table.get("state_schema")
+    state_schema: Path | dict[str, Any] | None = None
+    if isinstance(raw_schema, str):
+        if not raw_schema.strip():
+            raise _error(path, name, "state_schema", "must be a nonempty path or inline schema table")
+        schema_path = Path(raw_schema).expanduser()
+        if not schema_path.is_absolute():
+            schema_path = path.parent / schema_path
+        state_schema = schema_path.resolve()
+    elif isinstance(raw_schema, dict):
+        if not _is_json_content(raw_schema):
+            raise _error(path, name, "state_schema", "must be a JSON-compatible inline schema table")
+        state_schema = raw_schema
+    elif raw_schema is not None:
+        raise _error(path, name, "state_schema", "must be a path string or inline schema table")
+
+    raw_include = table.get("state_include")
+    state_include: tuple[str, ...] | None = None
+    if raw_include is not None:
+        if not isinstance(raw_include, list):
+            raise _error(path, name, "state_include", "must be an array of nonempty path strings")
+        if any(not isinstance(item, str) or not item.strip() for item in raw_include):
+            raise _error(path, name, "state_include", "must contain only nonempty path strings")
+        if len(raw_include) != len(set(raw_include)):
+            raise _error(path, name, "state_include", "must not contain duplicate paths")
+        state_include = tuple(raw_include)
+
+    if state_schema is None and state_include is None:
+        return None
+    return StateContract(state_schema=state_schema, state_include=state_include)
 
 
 def load_config(config: str | Path | None = None) -> DecisionConfig:
@@ -286,16 +495,67 @@ def load_config(config: str | Path | None = None) -> DecisionConfig:
     if not isinstance(document, dict):
         raise DecisionConfigError(f"{path}: expected a TOML document")
 
-    schema = _schema(document, path)
+    schema, default_provider = _schema(document, path)
+    if schema == 2:
+        unknown = sorted(set(document) - {"pyjev", "decision", "provider", "policy"})
+        if unknown:
+            raise DecisionConfigError(f"{path}: {unknown[0]}: unknown schema 2 field")
+        providers = {profile.name: profile for profile in BUILTIN_PROVIDER_PROFILES}
+        raw_providers = document.get("provider", {})
+        if not isinstance(raw_providers, dict):
+            raise DecisionConfigError(f"{path}: provider: expected a TOML table")
+        for name, raw_provider in raw_providers.items():
+            providers[name] = _parse_provider(name, raw_provider, path)
+        if default_provider not in providers:
+            raise _error(path, None, "pyjev.default_provider", f"unknown provider {default_provider!r}")
+
+        policies: dict[str, NamedPolicy] = {}
+        raw_policies = document.get("policy", {})
+        if not isinstance(raw_policies, dict):
+            raise DecisionConfigError(f"{path}: policy: expected a TOML table")
+        for name, raw_policy in raw_policies.items():
+            policies[name] = _parse_policy(name, raw_policy, path)
+    else:
+        providers = {}
+        policies = {}
+
     raw_decisions = document.get("decision")
     if not isinstance(raw_decisions, dict):
         raise DecisionConfigError(f"{path}: decision: expected a TOML table")
     decisions: dict[str, Decision] = {}
+    execution_bindings: dict[str, ExecutionBinding] = {}
+    state_contracts: dict[str, StateContract] = {}
     for name, raw in raw_decisions.items():
         if name in decisions:
             raise _error(path, name, "name", "duplicate decision name")
-        decisions[name] = _parse_decision(name, raw, path)
-    return DecisionConfig(path=path, schema=schema, decisions=decisions)
+        decisions[name] = _parse_decision(name, raw, path, schema=schema)
+        if schema == 2:
+            table = _require_table(raw, path, name, "decision")
+            provider = table.get("provider")
+            if provider is not None:
+                if not isinstance(provider, str) or not provider.strip():
+                    raise _error(path, name, "provider", "must be a nonempty provider name")
+                if provider not in providers:
+                    raise _error(path, name, "provider", f"unknown provider {provider!r}")
+            policy = table.get("policy")
+            if policy is not None:
+                if not isinstance(policy, str) or not policy.strip():
+                    raise _error(path, name, "policy", "must be a nonempty policy name")
+                if policy not in policies:
+                    raise _error(path, name, "policy", f"unknown policy {policy!r}")
+            execution_bindings[name] = ExecutionBinding(provider=provider, model=decisions[name].model, policy=policy)
+            if contract := _state_contract(table, path, name):
+                state_contracts[name] = contract
+    return DecisionConfig(
+        path=path,
+        schema=schema,
+        decisions=decisions,
+        providers=providers,
+        default_provider=default_provider,
+        execution_bindings=execution_bindings,
+        state_contracts=state_contracts,
+        policies=policies,
+    )
 
 
 def load_decisions(config: str | Path | None = None) -> dict[str, Decision]:

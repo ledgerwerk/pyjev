@@ -131,8 +131,12 @@ def test_credential_source_reports_file(monkeypatch, tmp_path):
     assert credentials.credential_source() == "file"
 
 
-def test_unreadable_file_raises_without_exposing_contents(monkeypatch, tmp_path):
-    path = set_config_home(monkeypatch, tmp_path)
+@pytest.mark.parametrize("provider", ["typesafe", "liquid"])
+def test_unreadable_file_raises_without_exposing_contents(monkeypatch, tmp_path, provider: str) -> None:
+    set_config_home(monkeypatch, tmp_path)
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.delenv("LIQUID_API_KEY", raising=False)
+    path = credentials.credential_file_path(provider)
     path.parent.mkdir(parents=True)
     path.write_text("super-secret-key\n", encoding="utf-8")
 
@@ -141,6 +145,71 @@ def test_unreadable_file_raises_without_exposing_contents(monkeypatch, tmp_path)
 
     monkeypatch.setattr(Path, "read_text", unreadable)
     with pytest.raises(credentials.CredentialError) as error:
-        credentials.get_api_key()
+        credentials.get_api_key(provider=provider)
     assert str(path) in str(error.value)
     assert "super-secret-key" not in str(error.value)
+
+
+def test_provider_credentials_use_provider_environment_and_isolated_keyring(monkeypatch, tmp_path) -> None:
+    typesafe_file = set_config_home(monkeypatch, tmp_path)
+    typesafe_file.parent.mkdir(parents=True)
+    typesafe_file.write_text("typesafe-file-key\n", encoding="utf-8")
+    keyring_calls: list[tuple[str, str]] = []
+
+    def get_password(service: str, username: str) -> str | None:
+        keyring_calls.append((service, username))
+        return None
+
+    monkeypatch.setattr(credentials.keyring, "get_password", get_password)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "typesafe-env-key")
+    monkeypatch.setenv("LIQUID_API_KEY", " liquid-env-key ")
+
+    assert credentials.get_api_key(provider="liquid") == "liquid-env-key"
+    assert keyring_calls == []
+
+    monkeypatch.delenv("LIQUID_API_KEY")
+    assert credentials.get_api_key(provider="liquid") is None
+    assert keyring_calls == [("pyjev", "liquid-api-key")]
+    assert credentials.get_api_key() == "typesafe-env-key"
+    assert credentials.get_api_key(provider="staging", env_name="STAGING_API_KEY") is None
+    assert keyring_calls[-1] == ("pyjev", "staging-api-key")
+
+
+def test_provider_credential_file_path_permissions_and_delete(monkeypatch, tmp_path) -> None:
+    config_home = tmp_path / "config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    path = credentials.credential_file_path("liquid")
+
+    assert path == config_home / "pyjev" / "credentials.d" / "liquid"
+    assert credentials.set_file_api_key("liquid-file-key", provider="liquid") == path
+    assert credentials.get_api_key(provider="liquid") == "liquid-file-key"
+    assert credentials.credential_source(provider="liquid") == "file"
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert path.parent.stat().st_mode & 0o777 == 0o700
+        assert path.parent.parent.stat().st_mode & 0o777 == 0o700
+
+    assert credentials.delete_api_key("liquid") is True
+    assert not path.exists()
+
+
+def test_provider_keyring_write_preserves_typesafe_username(monkeypatch) -> None:
+    calls: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(credentials.keyring, "set_password", lambda *args: calls.append(args))
+
+    credentials.set_api_key("typesafe-key")
+    credentials.set_api_key("liquid-key", provider="liquid")
+
+    assert calls == [
+        ("pyjev", "typesafe-api-key", "typesafe-key"),
+        ("pyjev", "liquid-api-key", "liquid-key"),
+    ]
+
+
+def test_custom_provider_environment_name_and_credential_path(monkeypatch, tmp_path) -> None:
+    set_config_home(monkeypatch, tmp_path)
+    monkeypatch.setenv("STAGING_DECISION_API_KEY", "staging-key")
+
+    assert credentials.get_api_key(provider="staging", env_name="STAGING_DECISION_API_KEY") == "staging-key"
+    assert credentials.credential_source(provider="staging", env_name="STAGING_DECISION_API_KEY") == "environment"
+    assert credentials.credential_file_path("staging").name == "staging"

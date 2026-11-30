@@ -407,14 +407,14 @@ def test_async_box_preserves_sdk_question_assets_and_image_header() -> None:
 def test_public_content_aliases_and_box_types_are_exported() -> None:
     from typesafe_sdk import Content as SDKContent
     from typesafe_sdk import ContentValue as SDKContentValue
-    from typesafe_sdk import JSONContent as SDKJSONContent
-    from typesafe_sdk import JSONValue as SDKJSONValue
 
     from pyjev import BoxDecision, BoxResult, Content, ContentValue, JSONContent, JSONValue
+    from pyjev.content import Entry
+    from pyjev.content import JSONValue as PyJevJSONValue
 
     assert Content is SDKContent
     assert ContentValue is SDKContentValue
-    assert JSONContent is SDKJSONContent
-    assert JSONValue is SDKJSONValue
+    assert JSONContent is Entry
+    assert JSONValue is PyJevJSONValue
     assert BoxDecision.__name__ == "BoxDecision"
     assert BoxResult.__name__ == "BoxResult"

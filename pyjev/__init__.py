@@ -8,14 +8,30 @@ from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Any
 
-from typesafe_sdk import Asset, Content, ContentValue, Image, JSONContent, JSONValue
+from typesafe_sdk import Asset, Content, ContentValue, Image
 
 from .batch import BatchError, BatchRecord, BatchResult, BatchSummary, amap
 from .client import AsyncJev, Jev
 from .compile import CompiledDecision, compile_decision
+from .content import Entry, JSONContent, JSONScalar, JSONValue
 from .decisions import BoxDecision, BundleDecision, ChoiceDecision, Decision, NoulDecision, ScoreDecision
+from .engine import AsyncDecisionEngine, DecisionEngine
 from .output import OutputPathError, format_json, format_jsonl, format_markdown, pluck, validate_pluck_path
 from .pipeline import Accepted, GateEvidence, Rejected
+from .providers import (
+    ProviderCapabilities,
+    ProviderCapabilityError,
+    ProviderConfigError,
+    ProviderNotFoundError,
+    ProviderProfile,
+    available_provider_profiles,
+    get_provider_profile,
+    register_provider_profile,
+    resolve_model,
+    resolve_provider,
+    validate_provider_request,
+)
+from .questions import BoxQuestion, ChoiceQuestion, NoulQuestion, ScoreQuestion
 from .results import BoxCoordinates, BoxResult, BundleResult, ChoiceResult, NoulResult, ScoreResult
 
 try:
@@ -46,9 +62,15 @@ __all__ = [
     "BoxCoordinates",
     "BoxDecision",
     "BoxResult",
+    "BoxQuestion",
+    "ChoiceQuestion",
+    "NoulQuestion",
+    "ScoreQuestion",
     "Content",
     "ContentValue",
+    "Entry",
     "JSONContent",
+    "JSONScalar",
     "JSONValue",
     "Accepted",
     "amap",
@@ -60,6 +82,19 @@ __all__ = [
     "Image",
     "Rejected",
     "OutputPathError",
+    "ProviderCapabilities",
+    "ProviderCapabilityError",
+    "DecisionEngine",
+    "AsyncDecisionEngine",
+    "ProviderConfigError",
+    "ProviderNotFoundError",
+    "ProviderProfile",
+    "available_provider_profiles",
+    "get_provider_profile",
+    "register_provider_profile",
+    "resolve_model",
+    "resolve_provider",
+    "validate_provider_request",
     "format_json",
     "format_jsonl",
     "format_markdown",
