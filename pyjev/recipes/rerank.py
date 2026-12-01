@@ -6,10 +6,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from ..client import AsyncJev, Jev
 from ..decisions import BundleDecision, NoulDecision, decision_to_dict
 from ..results import BundleResult, NoulResult
-from ._common import probability, threshold, validate_id, validate_model
+from ._common import AsyncEvaluator, SyncEvaluator, probability, threshold, validate_id, validate_model
 
 DEFAULT_CHUNK_SIZE = 64
 MAX_CHUNK_SIZE = 64
@@ -179,28 +178,28 @@ def interpret_rerank(plan: RerankPlan, decisions: Sequence[BundleResult]) -> Rer
     return RerankResult(plan.query, original, ranked, tuple(decisions))
 
 
-def execute_rerank(jev: Jev, plan: RerankPlan) -> RerankResult:
+def execute_rerank(jev: SyncEvaluator, plan: RerankPlan) -> RerankResult:
     results: list[BundleResult] = []
     for chunk in plan.chunks:
         result = jev.evaluate(chunk.decision, state=chunk.state)
         if not isinstance(result, BundleResult):
-            raise TypeError(f"Jev.evaluate returned a non-bundle result for rerank chunk {chunk.index}")
+            raise TypeError(f"sync evaluator returned a non-bundle result for rerank chunk {chunk.index}")
         results.append(result)
     return interpret_rerank(plan, results)
 
 
-async def aexecute_rerank(jev: AsyncJev, plan: RerankPlan) -> RerankResult:
+async def aexecute_rerank(jev: AsyncEvaluator, plan: RerankPlan) -> RerankResult:
     results: list[BundleResult] = []
     for chunk in plan.chunks:
         result = await jev.evaluate(chunk.decision, state=chunk.state)
         if not isinstance(result, BundleResult):
-            raise TypeError(f"AsyncJev.evaluate returned a non-bundle result for rerank chunk {chunk.index}")
+            raise TypeError(f"async evaluator returned a non-bundle result for rerank chunk {chunk.index}")
         results.append(result)
     return interpret_rerank(plan, results)
 
 
 def rerank(
-    jev: Jev,
+    jev: SyncEvaluator,
     query: str,
     candidates: Sequence[RerankCandidate],
     *,
@@ -220,7 +219,7 @@ def rerank(
 
 
 async def arerank(
-    jev: AsyncJev,
+    jev: AsyncEvaluator,
     query: str,
     candidates: Sequence[RerankCandidate],
     *,

@@ -23,9 +23,24 @@ A pluck selector cannot bypass an active confidence gate: when `--min-confidence
 ## Commands
 
 Primitive commands are `ask`/`noul`, `choice`, and `score`. Named decisions use `decide`.
-Management commands include `decision list`, `decision show`, `decision validate`, and
-`decision compile`. `auth set`, `auth status`, and `auth delete` manage credentials.
-`run` is the raw mixed-question escape hatch; `models` lists SDK models.
+Management commands include `provider list`, `provider show`, `decision list`, `decision show`,
+`decision validate`, and `decision compile`. `auth set`, `auth status`, `auth test`, and
+`auth delete` manage provider-scoped credentials. `run` is the raw mixed-question escape
+hatch; `models` lists models only for adapters that advertise model listing.
+
+Evaluation datasets, testing, calibration, baselines, diffs, and CI checks are covered in [Evaluation workflows](evaluation.md).
+
+## Provider selection
+
+`provider list` and `provider show NAME` display registered profile metadata and verified capabilities without contacting a provider or showing credential values. Use `--json` for machine-readable output. The built-in profiles are `typesafe` and `liquid`; see [Providers and capability limits](providers.md) for their capabilities and custom System One-compatible endpoint configuration.
+
+The `ask`, `noul`, `choice`, `score`, `decide`, `run`, and `models` commands accept `--provider`. Provider-aware evaluation commands also accept `--provider` and can use profiles from a schema 2 configuration. An explicit provider selection never falls back to another profile. `models --provider` is rejected locally when the selected adapter does not advertise model listing.
+
+```bash
+pyjev provider list --json
+pyjev provider show liquid
+pyjev decide ticket-route --provider liquid --model "$LIQUID_MODEL" --state "Duplicate charge"
+```
 
 ## Inspection
 
@@ -55,12 +70,13 @@ Choice/Score confidence signal, so Noul has no confidence gate.
 
 ## Exit codes
 
-| Exit | Meaning                                                   |
-| ---: | --------------------------------------------------------- |
-|    0 | Successful result and any gate passed                     |
-|    1 | Runtime, credential, API, network, or I/O failure         |
-|    2 | Usage or local validation error                           |
-|    3 | Valid Choice/Score result, but the confidence gate failed |
+| Exit | Meaning                                                                                           |
+| ---: | ------------------------------------------------------------------------------------------------- |
+|    0 | Successful result and any gate passed                                                             |
+|    1 | Runtime, credential, API, network, or I/O failure                                                 |
+|    2 | Usage or local validation error                                                                   |
+|    3 | Valid Choice/Score result, but the confidence gate failed                                         |
+|    4 | Evaluation quality assertion failed (for example, a test/check threshold or baseline regression). |
 
 Keep these codes stable in scripts.
 

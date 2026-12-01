@@ -1,0 +1,880 @@
+ pyjev/__init__.py             |  27 +++++-
+ pyjev/compile.py              |  70 +++++++++++-----
+ pyjev/decisions.py            |   6 +-
+ pyjev/engine.py               |  25 +++++-
+ pyjev/identity.py             | 129 +++++++++++++++++++++++++++++
+ pyjev/state.py                |  94 +++++++++++++++++++++
+ tests/test_compile.py         |  72 ++++++++++++++++
+ tests/test_identity.py        |  90 ++++++++++++++++++++
+ tests/test_state_contracts.py | 185 ++++++++++++++++++++++++++++++++++++++++++
+ 9 files changed, 672 insertions(+), 26 deletions(-)
+
+diff --git a/pyjev/__init__.py b/pyjev/__init__.py
+index a0f51f8..67803a5 100644
+--- a/pyjev/__init__.py
++++ b/pyjev/__init__.py
+@@ -14,8 +14,17 @@ from .batch import BatchError, BatchRecord, BatchResult, BatchSummary, amap
+ from .client import AsyncJev, Jev
+ from .compile import CompiledDecision, compile_decision
+ from .content import Entry, JSONContent, JSONScalar, JSONValue
+-from .decisions import BoxDecision, BundleDecision, ChoiceDecision, Decision, NoulDecision, ScoreDecision
+-from .engine import AsyncDecisionEngine, DecisionEngine
++from .decisions import (
++    BoxDecision,
++    BundleDecision,
++    ChoiceDecision,
++    Decision,
++    DecisionConfigNotFound,
++    NoulDecision,
++    ScoreDecision,
++    find_config,
++)
++from .engine import AsyncDecisionEngine, DecisionEngine, _load_validated_named_decision
+ from .output import OutputPathError, format_json, format_jsonl, format_markdown, pluck, validate_pluck_path
+ from .pipeline import Accepted, GateEvidence, Rejected
+ from .providers import (
+@@ -43,6 +52,19 @@ except ImportError:  # source checkout without generated setuptools-scm output
+         __version__ = "0.0.0"
+
+
++def _prevalidate_if_config_found(name: str, state: Any, config: str | Path | None) -> None:
++    if config is None:
++        try:
++            config_path = find_config()
++        except DecisionConfigNotFound:
++            return
++    else:
++        config_path = Path(config).expanduser()
++        if not config_path.is_file():
++            return
++    _load_validated_named_decision(name, state, config_path)
++
++
+ def decide(
+     name: str,
+     state: Any,
+@@ -54,6 +76,7 @@ def decide(
+     assets: Mapping[str, Asset] | None = None,
+ ) -> NoulResult | ChoiceResult | ScoreResult | BoxResult | BundleResult:
+     """Evaluate a named decision using a short-lived convenience client."""
++    _prevalidate_if_config_found(name, state, config)
+     with Jev(api_key=api_key, model=model, images=images) as jev:
+         return jev.decide(name, state=state, config=config, model=model, assets=assets)
+
+diff --git a/pyjev/compile.py b/pyjev/compile.py
+index 91559d1..cbbbedb 100644
+--- a/pyjev/compile.py
++++ b/pyjev/compile.py
+@@ -13,13 +13,17 @@ from .decisions import (
+     BundleDecision,
+     ChoiceDecision,
+     Decision,
++    DecisionConfigError,
+     NoulDecision,
+     ScoreDecision,
+     _is_json_content,
+     decision_spec_fingerprint,
+-    load_decision,
++    load_config,
+ )
++from .identity import binding_hash as make_binding_hash
++from .identity import contract_hash as make_contract_hash
+ from .questions import BoxQuestion, ChoiceQuestion, NoulQuestion, PortableQuestion, ScoreQuestion
++from .state import load_state_schema, validate_state
+
+
+ def validate_choice_criteria(
+@@ -70,17 +74,24 @@ class CompiledDecision:
+     config_path: Path
+     schema: int
+     fingerprint: str
++    contract_hash: str | None = None
++    binding_hash: str | None = None
+
+     def to_dict(self) -> dict[str, Any]:
+         """Return the stable, deterministic JSON-compatible preview contract."""
++        decision = {
++            "name": self.name,
++            "type": self.kind,
++            "config": _config_identifier(self.config_path),
++            "fingerprint": self.fingerprint,
++        }
++        if self.contract_hash is not None:
++            decision["contract_hash"] = self.contract_hash
++        if self.binding_hash is not None:
++            decision["binding_hash"] = self.binding_hash
+         return {
+             "schema": self.schema,
+-            "decision": {
+-                "name": self.name,
+-                "type": self.kind,
+-                "config": _config_identifier(self.config_path),
+-                "fingerprint": self.fingerprint,
+-            },
++            "decision": decision,
+             "request": {
+                 "state": self.state,
+                 "questions": {name: question.to_dict() for name, question in self.questions.items()},
+@@ -178,7 +189,7 @@ def compile_decision(
+     config: str | Path | None = None,
+     model: str | None = None,
+ ) -> CompiledDecision:
+-    """Compile a named primitive decision without constructing a client or calling the API.
++    """Compile a named decision without constructing a client or calling an API.
+
+     Parameters
+     ----------
+@@ -196,22 +207,43 @@ def compile_decision(
+     CompiledDecision
+         Immutable normalized request preview.
+     """
+-    decision = load_decision(name, config)
++    if not isinstance(name, str) or not name.strip():
++        raise DecisionConfigError("Decision name must be a nonempty string.")
++    loaded = load_config(config)
++    try:
++        decision = loaded.decisions[name]
++    except KeyError as exc:
++        raise DecisionConfigError(f"{loaded.path}: decision {name!r}: not found") from exc
++
++    provider_profile = None
++    provider_identity: Any = "typesafe"
++    if loaded.schema == 2:
++        binding = loaded.execution_bindings[name]
++        provider_name = binding.provider or loaded.default_provider
++        provider_profile = loaded.providers[provider_name]
++        provider_identity = provider_profile
++    default_model = provider_profile.default_model if provider_profile is not None else None
+     effective_model = model if model is not None else decision.model
+-    kind = type(decision).__name__.removesuffix("Decision").lower()
+-    # load_decision validates the complete file; compile deliberately never creates Jev.
+-    path = Path(config).expanduser().resolve() if config is not None else None
+-    if path is None:
+-        from .decisions import find_config
++    if effective_model is None:
++        effective_model = default_model
+
+-        path = find_config()
++    state_contract = loaded.state_contracts.get(name)
++    state_schema = load_state_schema(state_contract, loaded.path, name)
++    validate_state(state, state_schema, loaded.path, name)
++    state_include = state_contract.state_include if state_contract is not None else None
+     return CompiledDecision(
+         name=name,
+-        kind=kind,
++        kind=type(decision).__name__.removesuffix("Decision").lower(),
+         state=state,
+         questions=_compile_questions(decision),
+         model=effective_model,
+-        config_path=path,
+-        schema=1,
+-        fingerprint=decision_spec_fingerprint(decision),
++        config_path=loaded.path,
++        schema=loaded.schema,
++        fingerprint=decision_spec_fingerprint(decision, schema=loaded.schema),
++        contract_hash=make_contract_hash(
++            decision,
++            state_schema=state_schema,
++            state_include=state_include,
++        ),
++        binding_hash=make_binding_hash(provider_identity, effective_model),
+     )
+diff --git a/pyjev/decisions.py b/pyjev/decisions.py
+index 4318bf0..05d9cee 100644
+--- a/pyjev/decisions.py
++++ b/pyjev/decisions.py
+@@ -86,7 +86,7 @@ Decision: TypeAlias = PrimitiveDecision | BundleDecision
+
+ @dataclass(frozen=True, slots=True)
+ class StateContract:
+-    state_schema: Path | dict[str, Any] | None = None
++    state_schema: Path | dict[str, Any] | bool | None = None
+     state_include: tuple[str, ...] | None = None
+
+
+@@ -451,7 +451,7 @@ def _parse_policy(name: str, raw: Any, path: Path) -> NamedPolicy:
+
+ def _state_contract(table: dict[str, Any], path: Path, name: str) -> StateContract | None:
+     raw_schema = table.get("state_schema")
+-    state_schema: Path | dict[str, Any] | None = None
++    state_schema: Path | dict[str, Any] | bool | None = None
+     if isinstance(raw_schema, str):
+         if not raw_schema.strip():
+             raise _error(path, name, "state_schema", "must be a nonempty path or inline schema table")
+@@ -459,6 +459,8 @@ def _state_contract(table: dict[str, Any], path: Path, name: str) -> StateContra
+         if not schema_path.is_absolute():
+             schema_path = path.parent / schema_path
+         state_schema = schema_path.resolve()
++    elif isinstance(raw_schema, bool):
++        state_schema = raw_schema
+     elif isinstance(raw_schema, dict):
+         if not _is_json_content(raw_schema):
+             raise _error(path, name, "state_schema", "must be a JSON-compatible inline schema table")
+diff --git a/pyjev/engine.py b/pyjev/engine.py
+index 11f0ecc..e66255e 100644
+--- a/pyjev/engine.py
++++ b/pyjev/engine.py
+@@ -15,9 +15,10 @@ from .decisions import (
+     BundleDecision,
+     ChoiceDecision,
+     Decision,
++    DecisionConfigError,
+     NoulDecision,
+     ScoreDecision,
+-    load_decision,
++    load_config,
+ )
+ from .providers import (
+     AsyncDecisionProvider,
+@@ -34,6 +35,7 @@ from .providers.system_one import AsyncSystemOneSDKAdapter, SystemOneSDKAdapter
+ from .providers.typesafe import AsyncTypeSafeAdapter, TypeSafeAdapter
+ from .questions import PortableQuestion
+ from .results import BoxResult, BundleResult, ChoiceResult, NoulResult, PrimitiveResult, ScoreResult
++from .state import load_state_schema, validate_state
+
+
+ def _has_async_provider_methods(provider: object) -> bool:
+@@ -44,6 +46,23 @@ def _has_native_async_provider_methods(provider: object) -> bool:
+     return all(iscoroutinefunction(getattr(provider, method)) for method in ("execute", "models", "close"))
+
+
++def _load_validated_named_decision(
++    name: str,
++    state: Any,
++    config: str | Path | None,
++) -> Decision:
++    if not isinstance(name, str) or not name.strip():
++        raise DecisionConfigError("Decision name must be a nonempty string.")
++    loaded = load_config(config)
++    try:
++        decision = loaded.decisions[name]
++    except KeyError as exc:
++        raise DecisionConfigError(f"{loaded.path}: decision {name!r}: not found") from exc
++    state_schema = load_state_schema(loaded.state_contracts.get(name), loaded.path, name)
++    validate_state(state, state_schema, loaded.path, name)
++    return decision
++
++
+ class DecisionEngine:
+     """Execute provider-neutral decision questions through one configured provider."""
+
+@@ -220,7 +239,7 @@ class DecisionEngine:
+         model: str | None = None,
+         assets: Mapping[str, Any] | None = None,
+     ) -> PrimitiveResult | BundleResult:
+-        decision = load_decision(name, config)
++        decision = _load_validated_named_decision(name, state, config)
+         return self.evaluate(decision, state=state, model=model, assets=assets)
+
+     def run(
+@@ -443,7 +462,7 @@ class AsyncDecisionEngine:
+         model: str | None = None,
+         assets: Mapping[str, Any] | None = None,
+     ) -> PrimitiveResult | BundleResult:
+-        decision = load_decision(name, config)
++        decision = _load_validated_named_decision(name, state, config)
+         return await self.evaluate(decision, state=state, model=model, assets=assets)
+
+     async def run(
+diff --git a/pyjev/identity.py b/pyjev/identity.py
+new file mode 100644
+index 0000000..a95c7ad
+--- /dev/null
++++ b/pyjev/identity.py
+@@ -0,0 +1,129 @@
++"""Canonical identity hashes for decision contracts and execution inputs."""
++
++from __future__ import annotations
++
++import hashlib
++import json
++from collections.abc import Mapping, Sequence
++from dataclasses import asdict, is_dataclass
++from typing import Any
++
++from .decisions import (
++    BoxDecision,
++    BundleDecision,
++    ChoiceDecision,
++    ExecutionBinding,
++    NamedPolicy,
++    NoulDecision,
++    ScoreDecision,
++    decision_to_dict,
++)
++
++_DECISION_TYPES = (NoulDecision, ChoiceDecision, ScoreDecision, BoxDecision, BundleDecision)
++_RUNTIME_FIELDS = {"provider", "model", "policy"}
++
++
++def canonical_hash(value: Any) -> str:
++    """Return a SHA-256 hash of canonical, compact UTF-8 JSON."""
++    canonical = json.dumps(
++        value,
++        ensure_ascii=False,
++        sort_keys=True,
++        separators=(",", ":"),
++        allow_nan=False,
++    )
++    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
++
++
++def _decision_value(decision: Any) -> dict[str, Any]:
++    if isinstance(decision, _DECISION_TYPES):
++        return decision_to_dict(decision)
++    if isinstance(decision, Mapping):
++        return dict(decision)
++    raise TypeError("decision must be a decision declaration or mapping")
++
++
++def _semantic_declaration(declaration: Mapping[str, Any]) -> dict[str, Any]:
++    semantic = {key: value for key, value in declaration.items() if key not in _RUNTIME_FIELDS}
++    questions = semantic.get("questions")
++    if isinstance(questions, Mapping):
++        semantic["questions"] = {
++            name: _semantic_declaration(question) if isinstance(question, Mapping) else question
++            for name, question in questions.items()
++        }
++    return semantic
++
++
++def contract_hash(
++    decision: Any,
++    *,
++    state_schema: Any = None,
++    state_include: Sequence[str] | None = None,
++) -> str:
++    """Hash semantic decision behavior and optional state contract fields.
++
++    Provider, model, and policy settings belong to separate identity domains and
++    are excluded from the contract declaration.
++    """
++    contract = _semantic_declaration(_decision_value(decision))
++    if state_schema is not None:
++        contract["state_schema"] = state_schema
++    if state_include is not None:
++        contract["state_include"] = list(state_include)
++    return canonical_hash({"contract": contract})
++
++
++def _provider_value(provider: Any) -> Any:
++    if hasattr(provider, "to_dict") and callable(provider.to_dict):
++        return provider.to_dict()
++    if is_dataclass(provider) and not isinstance(provider, type):
++        return asdict(provider)
++    return provider
++
++
++def binding_hash(provider: Any, model: str | None = None) -> str:
++    """Hash a provider/model binding, accepting a profile or binding object."""
++    if isinstance(provider, ExecutionBinding):
++        model = model if model is not None else provider.model
++        provider = provider.provider
++    elif isinstance(provider, Mapping) and "provider" in provider:
++        model = model if model is not None else provider.get("model")
++        provider = provider["provider"]
++    return canonical_hash({"binding": {"provider": _provider_value(provider), "model": model}})
++
++
++def _policy_value(policy: Any) -> Any:
++    if isinstance(policy, NamedPolicy):
++        if policy.type == "confidence":
++            return {"type": policy.type, "minimum": policy.minimum}
++        if policy.type == "probability":
++            result: dict[str, Any] = {"type": policy.type}
++            if policy.at_least is not None:
++                result["at_least"] = policy.at_least
++            if policy.at_most is not None:
++                result["at_most"] = policy.at_most
++            return result
++    if hasattr(policy, "to_dict") and callable(policy.to_dict):
++        return policy.to_dict()
++    if is_dataclass(policy) and not isinstance(policy, type):
++        return asdict(policy)
++    return policy
++
++
++def policy_hash(policy: Any) -> str:
++    """Hash a named policy declaration without including its runtime result."""
++    return canonical_hash({"policy": _policy_value(policy)})
++
++
++def execution_hash(contract: str, binding: str, policy: str | None = None) -> str:
++    """Hash the identities that jointly describe one decision execution."""
++    return canonical_hash({"execution": {"contract": contract, "binding": binding, "policy": policy}})
++
++
++def dataset_hash(dataset: Any) -> str:
++    """Hash a dataset's canonical JSON representation."""
++    if hasattr(dataset, "to_dict") and callable(dataset.to_dict):
++        dataset = dataset.to_dict()
++    elif is_dataclass(dataset) and not isinstance(dataset, type):
++        dataset = asdict(dataset)
++    return canonical_hash({"dataset": dataset})
+diff --git a/pyjev/state.py b/pyjev/state.py
+new file mode 100644
+index 0000000..d924320
+--- /dev/null
++++ b/pyjev/state.py
+@@ -0,0 +1,94 @@
++"""JSON Schema loading and validation for decision state contracts."""
++
++from __future__ import annotations
++
++import json
++from pathlib import Path
++from typing import Any
++
++from jsonschema import Draft202012Validator
++from jsonschema.exceptions import SchemaError
++from jsonschema.validators import validator_for
++
++from .decisions import StateContract
++
++
++class StateContractError(ValueError):
++    """A configured state schema cannot be loaded or validated."""
++
++
++class StateValidationError(StateContractError):
++    """A state value does not satisfy its configured JSON Schema."""
++
++
++def _reject_json_constant(value: str) -> None:
++    raise ValueError(f"{value} is not valid JSON")
++
++
++def _validator_class(schema: dict[str, Any] | bool) -> Any:
++    if isinstance(schema, dict):
++        return validator_for(schema)
++    return Draft202012Validator
++
++
++def load_state_schema(
++    contract: StateContract | None,
++    config_path: Path,
++    decision_name: str,
++) -> dict[str, Any] | bool | None:
++    """Load an external schema and verify inline or loaded JSON Schema syntax."""
++    if contract is None or contract.state_schema is None:
++        return None
++
++    source = contract.state_schema
++    if isinstance(source, Path):
++        try:
++            schema = json.loads(source.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
++        except OSError as exc:
++            raise StateContractError(
++                f"{config_path}: decision {decision_name!r}: cannot read state schema {source}"
++            ) from exc
++        except ValueError as exc:
++            raise StateContractError(
++                f"{config_path}: decision {decision_name!r}: state schema is not valid JSON"
++            ) from exc
++    else:
++        schema = source
++
++    if not isinstance(schema, (dict, bool)):
++        raise StateContractError(
++            f"{config_path}: decision {decision_name!r}: state schema must be a JSON Schema object or boolean"
++        )
++    try:
++        _validator_class(schema).check_schema(schema)
++    except SchemaError as exc:
++        raise StateContractError(
++            f"{config_path}: decision {decision_name!r}: state schema is not a valid JSON Schema"
++        ) from exc
++    return schema
++
++
++def validate_state(
++    state: Any,
++    schema: dict[str, Any] | bool | None,
++    config_path: Path,
++    decision_name: str,
++) -> None:
++    """Validate state without including its contents in error messages."""
++    if schema is None:
++        return
++    validator = _validator_class(schema)(schema)
++    errors = sorted(
++        validator.iter_errors(state),
++        key=lambda error: (
++            tuple(str(part) for part in error.absolute_path),
++            str(error.validator),
++            error.message,
++        ),
++    )
++    if errors:
++        keyword = errors[0].validator
++        detail = f" ({keyword})" if isinstance(keyword, str) else ""
++        raise StateValidationError(
++            f"{config_path}: decision {decision_name!r}: state does not satisfy the configured JSON Schema{detail}"
++        )
+diff --git a/tests/test_compile.py b/tests/test_compile.py
+index ba9384b..6c0a72c 100644
+--- a/tests/test_compile.py
++++ b/tests/test_compile.py
+@@ -194,3 +194,75 @@ def test_compile_module_does_not_import_provider_sdk() -> None:
+     imports.extend(alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names)
+
+     assert not any(name == "typesafe_sdk" or name.startswith("providers") for name in imports)
++
++
++def schema2_config_file(tmp_path: Path, provider: str = "liquid") -> Path:
++    tmp_path.mkdir(parents=True, exist_ok=True)
++    path = tmp_path / ".pyjev.toml"
++    path.write_text(
++        f"""[pyjev]
++schema = 2
++default_provider = "liquid"
++
++[provider.liquid]
++type = "system-one"
++base_url = "https://api.liquid.ai/decisions"
++api_key_env = "LIQUID_API_KEY"
++model = "liquid-default"
++
++[provider.staging]
++type = "system-one"
++base_url = "https://decision.example.com"
++api_key_env = "STAGING_API_KEY"
++model = "staging-default"
++
++[decision.route]
++type = "choice"
++question = "Route this ticket"
++provider = "{provider}"
++model = "configured-model"
++
++[decision.route.options]
++billing = "Payments"
++engineering = "Technical"
++""",
++        encoding="utf-8",
++    )
++    return path
++
++
++def test_compile_schema2_exposes_stable_secret_free_identities(tmp_path: Path, monkeypatch) -> None:
++    path = schema2_config_file(tmp_path)
++    monkeypatch.setenv("LIQUID_API_KEY", "not-for-output")
++
++    first = compile_decision("route", state={"subject": "refund"}, config=path)
++    repeated = compile_decision("route", state={"subject": "refund"}, config=path)
++    changed_provider = compile_decision(
++        "route",
++        state={"subject": "refund"},
++        config=schema2_config_file(tmp_path / "staging", "staging"),
++    )
++    changed_model = compile_decision("route", state={"subject": "refund"}, config=path, model="override-model")
++
++    payload = first.to_dict()
++    assert payload == repeated.to_dict()
++    assert payload["schema"] == 2
++    assert len(payload["decision"]["contract_hash"]) == 64
++    assert len(payload["decision"]["binding_hash"]) == 64
++    assert first.contract_hash == changed_provider.contract_hash == changed_model.contract_hash
++    assert first.binding_hash != changed_provider.binding_hash
++    assert first.binding_hash != changed_model.binding_hash
++    assert first.fingerprint == changed_provider.fingerprint == changed_model.fingerprint
++    assert "not-for-output" not in json.dumps(payload)
++    assert "LIQUID_API_KEY" not in json.dumps(payload)
++
++
++def test_compile_schema1_keeps_the_historical_fingerprint_and_emits_identities(tmp_path: Path) -> None:
++    path = config_file(tmp_path)
++    compiled = compile_decision("route", state="state", config=path)
++    payload = compiled.to_dict()
++
++    assert payload["schema"] == 1
++    assert payload["decision"]["fingerprint"] == compiled.fingerprint
++    assert len(payload["decision"]["contract_hash"]) == 64
++    assert len(payload["decision"]["binding_hash"]) == 64
+diff --git a/tests/test_identity.py b/tests/test_identity.py
+new file mode 100644
+index 0000000..ae66371
+--- /dev/null
++++ b/tests/test_identity.py
+@@ -0,0 +1,90 @@
++from __future__ import annotations
++
++import hashlib
++import math
++
++import pytest
++
++from pyjev.decisions import ChoiceDecision, ExecutionBinding, NamedPolicy
++from pyjev.identity import (
++    binding_hash,
++    canonical_hash,
++    contract_hash,
++    dataset_hash,
++    execution_hash,
++    policy_hash,
++)
++from pyjev.providers import get_provider_profile
++
++
++def test_canonical_hash_uses_sorted_compact_utf8_json() -> None:
++    value = {"é": [1, 2], "a": {"second": True, "first": None}}
++    canonical = '{"a":{"first":null,"second":true},"é":[1,2]}'
++
++    assert canonical_hash(value) == hashlib.sha256(canonical.encode("utf-8")).hexdigest()
++    assert canonical_hash({"a": 1, "b": 2}) == canonical_hash({"b": 2, "a": 1})
++
++
++def test_canonical_hash_preserves_array_order_and_rejects_non_finite_numbers() -> None:
++    assert canonical_hash(["first", "second"]) != canonical_hash(["second", "first"])
++    for value in (math.nan, math.inf, -math.inf, {"nested": [math.nan]}):
++        with pytest.raises(ValueError):
++            canonical_hash(value)
++
++
++def test_contract_hash_tracks_semantics_but_excludes_execution_binding_fields() -> None:
++    decision = ChoiceDecision(
++        name="ticket-route",
++        question="Which team should handle this?",
++        options={"billing": "Payment issue", "engineering": "Technical issue"},
++        model="decision-model-a",
++    )
++    runtime_variant = {
++        "name": "ticket-route",
++        "type": "choice",
++        "question": "Which team should handle this?",
++        "options": {"engineering": "Technical issue", "billing": "Payment issue"},
++        "provider": "liquid",
++        "model": "decision-model-b",
++        "policy": "production",
++    }
++
++    assert contract_hash(decision) == contract_hash(runtime_variant)
++    assert contract_hash(decision) != contract_hash(
++        ChoiceDecision(
++            name="ticket-route",
++            question="Which team should handle this?",
++            options={"billing": "Payment issue", "engineering": "Different behavior"},
++        )
++    )
++    assert contract_hash(decision, state_schema={"type": "object"}) != contract_hash(
++        decision,
++        state_schema={"type": "object", "required": ["subject"]},
++    )
++    assert contract_hash(decision, state_include=["subject", "body"]) != contract_hash(
++        decision,
++        state_include=["body", "subject"],
++    )
++
++
++def test_binding_policy_execution_and_dataset_hashes_cover_their_own_domains() -> None:
++    liquid = get_provider_profile("liquid")
++    typesafe = get_provider_profile("typesafe")
++    liquid_binding = binding_hash("liquid", "d1.2")
++
++    assert liquid_binding == binding_hash(ExecutionBinding(provider="liquid", model="d1.2"))
++    assert liquid_binding != binding_hash("typesafe", "d1.2")
++    assert liquid_binding != binding_hash("liquid", "another-model")
++    assert binding_hash(liquid, "d1.2") != binding_hash(typesafe, "d1.2")
++
++    production = NamedPolicy(type="confidence", minimum=0.86)
++    assert policy_hash(production) == policy_hash({"type": "confidence", "minimum": 0.86})
++    assert policy_hash(production) != policy_hash(NamedPolicy(type="confidence", minimum=0.9))
++
++    base_execution = execution_hash("contract-hash", liquid_binding, policy_hash(production))
++    assert base_execution != execution_hash("other-contract-hash", liquid_binding, policy_hash(production))
++    assert base_execution != execution_hash("contract-hash", binding_hash(typesafe, "d1.2"), policy_hash(production))
++    assert base_execution != execution_hash("contract-hash", liquid_binding, None)
++
++    assert dataset_hash({"cases": [1, 2]}) == dataset_hash({"cases": [1, 2]})
++    assert dataset_hash({"cases": [1, 2]}) != dataset_hash({"cases": [2, 1]})
+diff --git a/tests/test_state_contracts.py b/tests/test_state_contracts.py
+new file mode 100644
+index 0000000..119f404
+--- /dev/null
++++ b/tests/test_state_contracts.py
+@@ -0,0 +1,185 @@
++from __future__ import annotations
++
++import asyncio
++import json
++from pathlib import Path
++from typing import Any
++
++import pytest
++
++import pyjev
++from pyjev.compile import compile_decision
++from pyjev.engine import AsyncDecisionEngine, DecisionEngine
++from pyjev.providers import ProviderCapabilities, ProviderRequest, ProviderResponse
++from pyjev.results import NoulResult
++from pyjev.state import StateContractError, StateValidationError
++
++
++class StateSpyProvider:
++    name = "state-spy"
++    capabilities = ProviderCapabilities(primitives=frozenset({"noul"}))
++
++    def __init__(self) -> None:
++        self.requests: list[ProviderRequest] = []
++
++    def execute(self, request: ProviderRequest) -> ProviderResponse:
++        self.requests.append(request)
++        answer = NoulResult(0.9, request.model or "fake-model", {}, {"noul": 0.9})
++        return ProviderResponse(
++            provider=self.name,
++            model=answer.model,
++            answers={"answer": answer},
++            usage={},
++            request_id="state-request",
++            raw={},
++        )
++
++    def models(self) -> list[dict[str, Any]]:
++        return []
++
++    def close(self) -> None:
++        return None
++
++
++class AsyncStateSpyProvider:
++    name = "async-state-spy"
++    capabilities = ProviderCapabilities(primitives=frozenset({"noul"}))
++
++    def __init__(self) -> None:
++        self.requests: list[ProviderRequest] = []
++
++    async def execute(self, request: ProviderRequest) -> ProviderResponse:
++        self.requests.append(request)
++        answer = NoulResult(0.9, request.model or "fake-model", {}, {"noul": 0.9})
++        return ProviderResponse(
++            provider=self.name,
++            model=answer.model,
++            answers={"answer": answer},
++            usage={},
++            request_id="async-state-request",
++            raw={},
++        )
++
++    async def models(self) -> list[dict[str, Any]]:
++        return []
++
++    async def close(self) -> None:
++        return None
++
++
++def inline_config(tmp_path: Path) -> Path:
++    path = tmp_path / ".pyjev.toml"
++    path.write_text(
++        """[pyjev]
++schema = 2
++
++[decision.route]
++type = "noul"
++question = "Is the ticket valid?"
++[decision.route.state_schema]
++type = "object"
++required = ["subject"]
++
++[decision.route.state_schema.properties.subject]
++type = "string"
++maxLength = 5
++""",
++        encoding="utf-8",
++    )
++    return path
++
++
++def external_config(tmp_path: Path, schema: dict[str, Any]) -> Path:
++    schema_dir = tmp_path / "schemas"
++    schema_dir.mkdir(parents=True, exist_ok=True)
++    (schema_dir / "state.json").write_text(json.dumps(schema), encoding="utf-8")
++    config = tmp_path / ".pyjev.toml"
++    config.write_text(
++        '[pyjev]\nschema=2\n[decision.route]\ntype="noul"\nquestion="Is it valid?"\n'
++        'state_schema="schemas/state.json"\n',
++        encoding="utf-8",
++    )
++    return config
++
++
++def test_invalid_state_is_rejected_before_sync_provider_call(tmp_path: Path) -> None:
++    provider = StateSpyProvider()
++    engine = DecisionEngine(provider=provider)
++
++    with pytest.raises(StateValidationError, match="configured JSON Schema") as error:
++        engine.decide("route", state={"subject": 147}, config=inline_config(tmp_path))
++
++    assert "147" not in str(error.value)
++    assert provider.requests == []
++
++    result = engine.decide("route", state={"subject": "issue"}, config=inline_config(tmp_path))
++    assert result.value == 0.9
++    assert len(provider.requests) == 1
++
++
++def test_invalid_state_is_rejected_before_async_provider_call(tmp_path: Path) -> None:
++    async def run() -> None:
++        provider = AsyncStateSpyProvider()
++        engine = AsyncDecisionEngine(provider=provider)
++
++        with pytest.raises(StateValidationError, match="configured JSON Schema"):
++            await engine.decide("route", state={"subject": 147}, config=inline_config(tmp_path))
++
++        assert provider.requests == []
++        await engine.close()
++
++    asyncio.run(run())
++
++
++def test_external_schema_content_not_path_affects_compiled_contract_identity(tmp_path: Path) -> None:
++    schema = {"type": "object", "required": ["subject"], "properties": {"subject": {"type": "string"}}}
++    first_config = external_config(tmp_path / "first", schema)
++    second_config = external_config(tmp_path / "second", schema)
++
++    first = compile_decision("route", state={"subject": "refund"}, config=first_config)
++    second = compile_decision("route", state={"subject": "refund"}, config=second_config)
++    assert first.contract_hash == second.contract_hash
++
++    changed = dict(schema)
++    changed["title"] = "support-ticket-state"
++    changed_config = external_config(tmp_path / "changed", changed)
++    changed_compilation = compile_decision("route", state={"subject": "refund"}, config=changed_config)
++    assert changed_compilation.contract_hash != first.contract_hash
++
++
++def test_missing_or_invalid_external_schema_fails_before_provider_call(tmp_path: Path) -> None:
++    config = tmp_path / ".pyjev.toml"
++    config.write_text(
++        '[pyjev]\nschema=2\n[decision.route]\ntype="noul"\nquestion="Is it valid?"\nstate_schema="missing.json"\n',
++        encoding="utf-8",
++    )
++    provider = StateSpyProvider()
++    engine = DecisionEngine(provider=provider)
++    with pytest.raises(StateContractError, match="cannot read state schema"):
++        engine.decide("route", state={}, config=config)
++    assert provider.requests == []
++
++    (tmp_path / "missing.json").write_text('{"type":"unknown-type"}', encoding="utf-8")
++    with pytest.raises(StateContractError, match="not a valid JSON Schema"):
++        engine.decide("route", state={}, config=config)
++    assert provider.requests == []
++
++
++def test_boolean_inline_schema_is_supported(tmp_path: Path) -> None:
++    config = tmp_path / ".pyjev.toml"
++    config.write_text(
++        '[pyjev]\nschema=2\n[decision.route]\ntype="noul"\nquestion="Is it valid?"\nstate_schema=false\n',
++        encoding="utf-8",
++    )
++    with pytest.raises(StateValidationError):
++        compile_decision("route", state={}, config=config)
++
++
++def test_convenience_decide_validates_before_jev_construction(tmp_path: Path, monkeypatch) -> None:
++    class UnexpectedJev:
++        def __init__(self, **kwargs: Any) -> None:
++            raise AssertionError(f"Jev should not be constructed: {kwargs}")
++
++    monkeypatch.setattr(pyjev, "Jev", UnexpectedJev)
++    with pytest.raises(StateValidationError):
++        pyjev.decide("route", state={"subject": 147}, config=inline_config(tmp_path))

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Iterable, Mapping
 from typing import Any
+
+from .paths import PathSyntaxError, parse_path
 
 
 class OutputPathError(ValueError):
@@ -80,31 +81,10 @@ def pluck(value: Any, path: str) -> Any:
 
 
 def _parse_path(path: str) -> list[str | int]:
-    if not isinstance(path, str) or not path:
-        raise OutputPathError("pluck path must be a nonempty string")
-    tokens: list[str | int] = []
-    for segment in path.split("."):
-        if not segment:
-            raise OutputPathError(f"invalid pluck path {path!r}")
-        index = 0
-        key_match = re.match(r"[^\[\]]+", segment)
-        if key_match is not None:
-            tokens.append(key_match.group())
-            index = key_match.end()
-        while index < len(segment):
-            if segment[index] != "[":
-                raise OutputPathError(f"invalid pluck path {path!r}")
-            end = segment.find("]", index + 1)
-            if end < 0:
-                raise OutputPathError(f"invalid pluck path {path!r}")
-            raw_index = segment[index + 1 : end]
-            if not raw_index.isdigit():
-                raise OutputPathError(f"pluck path indexes must be nonnegative integers: {path!r}")
-            tokens.append(int(raw_index))
-            index = end + 1
-    if not tokens:
-        raise OutputPathError("pluck path must select at least one key or index")
-    return tokens
+    try:
+        return parse_path(path, label="pluck path")
+    except PathSyntaxError as exc:
+        raise OutputPathError(str(exc)) from exc
 
 
 def validate_pluck_path(path: str) -> None:

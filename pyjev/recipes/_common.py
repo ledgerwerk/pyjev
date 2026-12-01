@@ -4,7 +4,25 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any
+from typing import Any, Protocol
+
+from ..decisions import Decision
+from ..results import BundleResult, PrimitiveResult
+
+RecipeResult = PrimitiveResult | BundleResult
+
+
+class SyncEvaluator(Protocol):
+    """Minimal synchronous evaluator accepted by recipe execution helpers."""
+
+    def evaluate(self, decision: Decision, *, state: Any) -> RecipeResult: ...
+
+
+class AsyncEvaluator(Protocol):
+    """Minimal native-async evaluator accepted by recipe execution helpers."""
+
+    async def evaluate(self, decision: Decision, *, state: Any) -> RecipeResult: ...
+
 
 _ID_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9._:-]{0,63}\Z")
 

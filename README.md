@@ -5,36 +5,31 @@
 
 # pyjev
 
-**Turn Jev judgments into reusable, inspectable decision contracts for Python, shell, and CI.**
+**Decisions as Code for Python, shell, and CI.**
 
-`pyjev` is a decision-engineering layer over TypeSafe's official `typesafe-sdk`.
-The SDK is the right tool for making System One requests. pyjev is for the point
-where a judgment becomes part of your application: give it a stable name, validate
-and inspect it offline, reuse it from Python and shell, preserve its uncertainty,
-and apply explicit local policy before your code acts.
+PyJev packages judgments as named, version-controlled contracts. Validate and compile them offline, execute through a selected provider, preserve confidence and result evidence, and apply caller-owned policy separately from execution.
 
-pyjev does not replace TypeSafe's transport or model APIs. It delegates requests,
-retries, assets, authentication, and API errors to `typesafe-sdk`, then adds
-source-controlled decision contracts, deterministic request compilation,
-application-level result and policy primitives, reusable semantic recipes, and
-bounded automation tooling.
+PyJev began as a TypeSafe Jev workflow layer. Its `Jev` and `AsyncJev` APIs keep TypeSafe defaults, and schema 1 projects continue to resolve to TypeSafe, preserving documented v0.1 defaults. The v0.2 provider boundary adds portable decision contracts and a built-in Liquid profile. Provider selection is explicit. PyJev does not silently switch providers.
+
+`typesafe-sdk` remains the official TypeSafe transport and low-level escape hatch. PyJev delegates execution through verified adapters and exposes each profile's checked capabilities rather than claiming universal API compatibility.
 
 ## SDK or pyjev?
 
-| Need                                                          | `typesafe-sdk`                         | `pyjev`                                                  |
-| ------------------------------------------------------------- | -------------------------------------- | -------------------------------------------------------- |
-| Make a System One request                                     | Yes, the primary API                   | Yes, delegates to the SDK                                |
-| Sync and async clients                                        | Yes                                    | Yes, with pyjev decision and recipe APIs                 |
-| Typed SDK questions and answers                               | Yes                                    | Wraps SDK results in pyjev result and workflow contracts |
-| Low-level retry, transport, and request controls              | Yes                                    | Intentionally delegated to the SDK                       |
-| Named project decisions                                       | Build your own application abstraction | Declare them in `.pyjev.toml`                            |
-| Validate or inspect a decision without credentials or network | Build your own tooling                 | `decision validate` and `decision compile`               |
-| Deterministic decision-spec fingerprint                       | Build your own                         | Included in compiled decision output                     |
-| Reuse one named decision from Python and shell/CI             | Build your own                         | Yes                                                      |
-| Shell-safe confidence gate and exit contract                  | Build your own                         | Yes                                                      |
-| Inspectable `build -> execute -> interpret` recipes           | Cookbook or application code           | Yes                                                      |
-| Bounded, ordered async batch records                          | Build your own                         | `pyjev.amap`                                             |
-| Latest or lower-level SDK features                            | Yes                                    | Use the SDK directly when pyjev does not expose them     |
+| Need                                                          | TypeSafe `typesafe-sdk`                | `pyjev`                                              |
+| ------------------------------------------------------------- | -------------------------------------- | ---------------------------------------------------- |
+| Make a direct TypeSafe System One request                     | Yes, the primary API                   | Yes, through the TypeSafe adapter                    |
+| Use supported Liquid decisions                                | Not its purpose                        | Yes, through the built-in Liquid profile             |
+| Sync and async execution                                      | Yes                                    | Yes, with provider-neutral decision engines          |
+| Low-level transport, retries, and SDK request controls        | Yes                                    | Use the SDK directly                                 |
+| Named project decisions                                       | Build your own application abstraction | Declare them in `.pyjev.toml`                        |
+| Validate or inspect a decision without credentials or network | Build your own tooling                 | `decision validate` and `decision compile`           |
+| Deterministic contract identity                               | Build your own                         | Included in compiled decision output                 |
+| Reuse one named decision from Python and shell/CI             | Build your own                         | Yes                                                  |
+| Shell-safe confidence gate and exit contract                  | Build your own                         | Yes                                                  |
+| Inspectable `build -> execute -> interpret` recipes           | Cookbook or application code           | Yes                                                  |
+| Bounded, ordered async batch records                          | Build your own                         | `pyjev.amap`                                         |
+| Provider capabilities and explicit selection                  | Provider-specific                      | `provider list`, `provider show`, and `--provider`   |
+| Latest or lower-level SDK features                            | Yes                                    | Use the SDK directly when pyjev does not expose them |
 
 > **Rule of thumb:** If a call is a local implementation detail, the SDK is
 > usually enough. If the judgment has a stable name, is reviewed or reused, crosses
@@ -88,6 +83,29 @@ The useful abstraction is not `jev.decide()` versus `client.system_one()`. It is
 that `ticket-route` is now a project-level contract that can be validated and
 inspected independently, then invoked consistently from multiple surfaces.
 
+## Run the same contract with another provider
+
+The quickstart above uses the legacy TypeSafe default. Schema 1 contracts remain valid and continue to select TypeSafe unless a caller explicitly selects another provider. For the built-in Liquid profile, configure its credential and provide the model required by that provider:
+
+```bash
+export LIQUID_API_KEY='...'
+export LIQUID_MODEL='your-model-id'
+pyjev provider list
+pyjev provider show liquid
+pyjev decide ticket-route --state "Stripe checkout fails" --provider liquid --model "$LIQUID_MODEL" --json
+```
+
+The Python engine uses the same explicit selection:
+
+```python
+from pyjev import DecisionEngine
+
+with DecisionEngine(provider="liquid", model="<model-id>") as engine:
+    result = engine.decide("ticket-route", state="Stripe checkout fails")
+```
+
+Inspect `provider show` before choosing a profile. The built-in Liquid adapter advertises Noul, Choice, and Score support, not Box, image input, or model listing. Provider choice does not rewrite the decision contract, and an unavailable or incompatible provider never triggers an automatic switch. Existing `Jev` and `AsyncJev` calls retain their TypeSafe defaults.
+
 ## Why contracts instead of inline SDK calls?
 
 A named decision can be:
@@ -107,8 +125,7 @@ side-by-side example.
 
 ## From primitives to application workflows
 
-TypeSafe provides the underlying Jev primitives. pyjev also packages recurring
-application patterns as inspectable recipes:
+Provider-neutral engines expose supported primitives through the selected adapter, while `Jev` and `AsyncJev` preserve the TypeSafe-default API. PyJev also packages recurring application patterns as inspectable recipes:
 
 - `find`: rank candidates and independently judge whether any actually applies;
 - `extract`: discover literal candidates deterministically, then disambiguate only
@@ -238,18 +255,25 @@ limits, examples, and experimental-status details.
 
 ## Authentication
 
-Use the hidden interactive prompt for local setup or `TYPESAFE_API_KEY` in CI:
+Use the hidden interactive prompt for local TypeSafe setup or `TYPESAFE_API_KEY` in CI. TypeSafe remains the default:
 
 ```bash
 pyjev auth set
 pyjev auth test
 export TYPESAFE_API_KEY='...'
+pyjev auth test --json
 ```
 
-`pyjev auth test` performs one minimal official-SDK request and reports safe
-credential-source and model metadata. Do not put secrets in `.pyjev.toml`. The
-explicit `auth set --api-key` option remains available for compatibility but is
-unsafe because shell history and process inspection may expose it.
+Liquid credentials use a separate environment variable, keyring entry, and provider-specific file. Liquid authentication tests require an explicit model because the profile has no default:
+
+```bash
+export LIQUID_MODEL='your-model-id'
+pyjev auth set --provider liquid
+pyjev auth status --provider liquid
+pyjev auth test --provider liquid --model "$LIQUID_MODEL" --json
+```
+
+Authentication-test output reports only the credential source, status, and model metadata. It never prints credential values. Do not put secrets in `.pyjev.toml`. The explicit `auth set --api-key` option remains available for compatibility but is unsafe because shell history and process inspection may expose the value. The plaintext file fallback is not encrypted, even though its permissions are restricted.
 
 ## pyjev, the SDK, and other tools
 
@@ -289,6 +313,7 @@ pip install -e '.[dev,docs]'
 - [Python API](docs/python-api.md)
 - [Image inputs](docs/images.md)
 - [CLI and exit codes](docs/cli.md)
+- [Provider profiles and capabilities](docs/providers.md)
 - [Agent skill](docs/agent-skill.md)
 - [Runnable examples](examples/README.md)
 - [TypeSafe Jev documentation](https://docs.typesafe.ai/)

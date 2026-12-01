@@ -7,9 +7,9 @@ import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from ..client import AsyncJev, Jev
 from ..decisions import BundleDecision, ChoiceDecision, NoulDecision, decision_to_dict
 from ..results import BundleResult, ChoiceResult, NoulResult
+from ._common import AsyncEvaluator, SyncEvaluator
 
 _NO_CANDIDATE = "__no_candidate__"
 _ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
@@ -212,24 +212,24 @@ def interpret_find(plan: FindPlan, decision: BundleResult) -> FindResult:
     )
 
 
-def execute_find(jev: Jev, plan: FindPlan) -> FindResult:
+def execute_find(jev: SyncEvaluator, plan: FindPlan) -> FindResult:
     """Execute an already-inspected find plan through the supplied sync client."""
     result = jev.evaluate(plan.decision, state=plan.state)
     if not isinstance(result, BundleResult):
-        raise TypeError("Jev.evaluate returned a non-bundle result for a find plan")
+        raise TypeError("sync evaluator returned a non-bundle result for a find plan")
     return interpret_find(plan, result)
 
 
-async def aexecute_find(jev: AsyncJev, plan: FindPlan) -> FindResult:
+async def aexecute_find(jev: AsyncEvaluator, plan: FindPlan) -> FindResult:
     """Execute an already-inspected find plan through the supplied async client."""
     result = await jev.evaluate(plan.decision, state=plan.state)
     if not isinstance(result, BundleResult):
-        raise TypeError("AsyncJev.evaluate returned a non-bundle result for a find plan")
+        raise TypeError("async evaluator returned a non-bundle result for a find plan")
     return interpret_find(plan, result)
 
 
 def find(
-    jev: Jev,
+    jev: SyncEvaluator,
     query: str,
     candidates: list[Candidate] | tuple[Candidate, ...],
     *,
@@ -246,7 +246,7 @@ def find(
 
 
 async def afind(
-    jev: AsyncJev,
+    jev: AsyncEvaluator,
     query: str,
     candidates: list[Candidate] | tuple[Candidate, ...],
     *,

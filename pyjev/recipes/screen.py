@@ -5,10 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from ..client import AsyncJev, Jev
 from ..decisions import BundleDecision, NoulDecision, decision_to_dict
 from ..results import BundleResult, NoulResult
-from ._common import probability, threshold, validate_model
+from ._common import AsyncEvaluator, SyncEvaluator, probability, threshold, validate_model
 
 SCREEN_QUESTIONS = {
     "instructions": (
@@ -158,22 +157,22 @@ def interpret_screen(plan: ScreenPlan, result: BundleResult) -> ScreenResult:
     return ScreenResult(outcome, probabilities, checks, result)
 
 
-def execute_screen(jev: Jev, plan: ScreenPlan) -> ScreenResult:
+def execute_screen(jev: SyncEvaluator, plan: ScreenPlan) -> ScreenResult:
     result = jev.evaluate(plan.decision, state=plan.state)
     if not isinstance(result, BundleResult):
-        raise TypeError("Jev.evaluate returned a non-bundle result for screen")
+        raise TypeError("sync evaluator returned a non-bundle result for screen")
     return interpret_screen(plan, result)
 
 
-async def aexecute_screen(jev: AsyncJev, plan: ScreenPlan) -> ScreenResult:
+async def aexecute_screen(jev: AsyncEvaluator, plan: ScreenPlan) -> ScreenResult:
     result = await jev.evaluate(plan.decision, state=plan.state)
     if not isinstance(result, BundleResult):
-        raise TypeError("AsyncJev.evaluate returned a non-bundle result for screen")
+        raise TypeError("async evaluator returned a non-bundle result for screen")
     return interpret_screen(plan, result)
 
 
 def screen(
-    jev: Jev,
+    jev: SyncEvaluator,
     content: str,
     purpose: str,
     *,
@@ -185,7 +184,7 @@ def screen(
 
 
 async def ascreen(
-    jev: AsyncJev,
+    jev: AsyncEvaluator,
     content: str,
     purpose: str,
     *,

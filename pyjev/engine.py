@@ -35,7 +35,7 @@ from .providers.system_one import AsyncSystemOneSDKAdapter, SystemOneSDKAdapter
 from .providers.typesafe import AsyncTypeSafeAdapter, TypeSafeAdapter
 from .questions import PortableQuestion
 from .results import BoxResult, BundleResult, ChoiceResult, NoulResult, PrimitiveResult, ScoreResult
-from .state import load_state_schema, validate_state
+from .state import load_state_schema, project_state, validate_state
 
 
 def _has_async_provider_methods(provider: object) -> bool:
@@ -50,7 +50,7 @@ def _load_validated_named_decision(
     name: str,
     state: Any,
     config: str | Path | None,
-) -> Decision:
+) -> tuple[Decision, Any]:
     if not isinstance(name, str) or not name.strip():
         raise DecisionConfigError("Decision name must be a nonempty string.")
     loaded = load_config(config)
@@ -58,9 +58,11 @@ def _load_validated_named_decision(
         decision = loaded.decisions[name]
     except KeyError as exc:
         raise DecisionConfigError(f"{loaded.path}: decision {name!r}: not found") from exc
-    state_schema = load_state_schema(loaded.state_contracts.get(name), loaded.path, name)
+    state_contract = loaded.state_contracts.get(name)
+    state_schema = load_state_schema(state_contract, loaded.path, name)
     validate_state(state, state_schema, loaded.path, name)
-    return decision
+    include_paths = state_contract.state_include if state_contract is not None else None
+    return decision, project_state(state, include_paths, loaded.path, name)
 
 
 class DecisionEngine:
@@ -239,8 +241,8 @@ class DecisionEngine:
         model: str | None = None,
         assets: Mapping[str, Any] | None = None,
     ) -> PrimitiveResult | BundleResult:
-        decision = _load_validated_named_decision(name, state, config)
-        return self.evaluate(decision, state=state, model=model, assets=assets)
+        decision, projected_state = _load_validated_named_decision(name, state, config)
+        return self.evaluate(decision, state=projected_state, model=model, assets=assets)
 
     def run(
         self,
@@ -462,8 +464,8 @@ class AsyncDecisionEngine:
         model: str | None = None,
         assets: Mapping[str, Any] | None = None,
     ) -> PrimitiveResult | BundleResult:
-        decision = _load_validated_named_decision(name, state, config)
-        return await self.evaluate(decision, state=state, model=model, assets=assets)
+        decision, projected_state = _load_validated_named_decision(name, state, config)
+        return await self.evaluate(decision, state=projected_state, model=model, assets=assets)
 
     async def run(
         self,

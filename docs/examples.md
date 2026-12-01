@@ -13,6 +13,30 @@ set, the full distribution, and an application-level confidence policy.
 `haunted_ci.py` demonstrates a named Score decision, an ordered rubric, fractional scores,
 a legend, and confidence-aware action.
 
+## Support routing
+
+`support_triage.py` asks six questions in one bundle and then applies confidence gates, routing, refund and reproducibility thresholds, and score weights in ordinary Python. Low-confidence intent or severity leads to human review. The returned route is a proposal; the example does not call a handler. Its sample state contains only a synthetic `message`, but a real message is still sent to the selected provider. Project away unrelated or sensitive state before execution.
+
+```bash
+python examples/support_triage.py
+python examples/support_triage.py --provider liquid --model "$LIQUID_MODEL"
+```
+
+Provider selection is explicit. Liquid requires an explicit model. Thresholds and weights are example application policy, not correctness guarantees.
+
+## Grounded invoice extraction
+
+`grounded_extraction.py` uses Python regex matches as the complete invoice candidate set. The decision can select a supplied literal or `none`; it cannot generate an undeclared invoice ID. Deduplication preserves source order, the four-candidate limit fails locally instead of truncating, and integer normalization is deterministic Python. Results below the caller's confidence threshold remain `review`, and no action is dispatched.
+
+The default command is an offline preview. `--show-candidates` prints literal values locally. Only `--send` makes a provider request, and that request includes the full document and candidate list. The result summary omits the source document and raw provider payload.
+
+```bash
+python examples/grounded_extraction.py --show-candidates
+python examples/grounded_extraction.py --send
+```
+
+The candidate set is document-specific, so this dynamic recipe is not currently a fixed `pyjev decision test` dataset. Its discovery and interpretation are tested with fake evaluators; use `decision test` for a named decision with a stable contract.
+
 ## Connect Four
 
 `connect_four.py` demonstrates deterministic preprocessing, dynamic Choice criteria,

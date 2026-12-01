@@ -1,0 +1,164 @@
+schema: releaseledger.entry-batch.v1
+operation: create
+schema_version: 1
+object_type: release_entry_batch
+release_version: v0.2.0
+git_base_ref: 3ab5757a3d8e4c54de3975c2f88cf36ede3b6d56
+git_base_sha: 3ab5757a3d8e4c54de3975c2f88cf36ede3b6d56
+git_head_ref: e78752f3eefe78b3fc1046737bedadc218dd154c
+git_head_sha: e78752f3eefe78b3fc1046737bedadc218dd154c
+include_merges: nontrivial
+entries:
+  - kind: added
+    summary: "Added TypeSafe and Liquid profiles, provider-neutral engines, schema 2 bindings, and pre-request capability checks"
+    status: accepted
+    source_refs:
+      - git:a5d075aa69486fe395715a2656de1bd850c2592c
+    paths:
+      - pyjev/engine.py
+      - pyjev/providers/base.py
+      - pyjev/providers/capabilities.py
+      - pyjev/providers/profiles.py
+      - pyjev/providers/registry.py
+      - pyjev/providers/system_one.py
+      - pyjev/providers/typesafe.py
+      - pyjev/decisions.py
+      - pyjev/questions.py
+      - pyjev/credentials.py
+      - tests/test_engine.py
+      - tests/test_async_engine.py
+      - tests/test_provider_capabilities.py
+      - tests/test_provider_liquid_profile.py
+      - tests/test_schema2_config.py
+      - tests/test_v020_compatibility.py
+    sources:
+      - git:a5d075aa69486fe395715a2656de1bd850c2592c
+      - tl:task-0014
+    contributors:
+      - "@holgern"
+  - kind: added
+    summary: "Added canonical identities and schema-validated state contracts with deterministic projection before provider execution"
+    status: accepted
+    source_refs:
+      - git:e78752f3eefe78b3fc1046737bedadc218dd154c
+    paths:
+      - pyjev/identity.py
+      - pyjev/state.py
+      - pyjev/paths.py
+      - pyjev/compile.py
+      - pyjev/engine.py
+      - tests/test_identity.py
+      - tests/test_state_contracts.py
+      - tests/test_compile.py
+    sources:
+      - git:e78752f3eefe78b3fc1046737bedadc218dd154c
+      - tl:task-0014
+    contributors:
+      - "@holgern"
+  - kind: added
+    summary: "Added JSONL decision evaluation with primitive metrics, bounded execution, privacy-safe reports, and strict baselines"
+    status: accepted
+    paths:
+      - pyjev/evaluation/dataset.py
+      - pyjev/evaluation/metrics.py
+      - pyjev/evaluation/runner.py
+      - pyjev/evaluation/report.py
+      - pyjev/evaluation/baseline.py
+      - pyjev/cli.py
+      - tests/test_evaluation_dataset.py
+      - tests/test_evaluation_metrics.py
+      - tests/test_evaluation_runner.py
+      - tests/test_evaluation_baseline.py
+      - docs/evaluation.md
+    sources:
+      - tl:task-0014
+    contributors:
+      - "@holgern"
+  - kind: added
+    summary: "Added provider-free behavioral diffs, CI checks, deterministic calibration, and explicit-provider benchmarks"
+    status: accepted
+    paths:
+      - pyjev/evaluation/diff.py
+      - pyjev/evaluation/calibration.py
+      - pyjev/evaluation/benchmark.py
+      - pyjev/cli.py
+      - tests/test_evaluation_diff.py
+      - tests/test_evaluation_calibration.py
+      - tests/test_evaluation_benchmark.py
+      - docs/evaluation.md
+    sources:
+      - tl:task-0014
+    contributors:
+      - "@holgern"
+  - kind: added
+    summary: "Added privacy-controlled decision records with local replay and explicit live re-evaluation"
+    status: accepted
+    paths:
+      - pyjev/recording.py
+      - pyjev/__init__.py
+      - tests/test_recording.py
+      - tests/test_recording_jsonl.py
+      - tests/test_recording_replay.py
+      - tests/test_recording_reevaluation.py
+      - docs/recording.md
+    sources:
+      - tl:task-0014
+    contributors:
+      - "@holgern"
+  - kind: added
+    summary: "Added provider inspection, explicit execution selection, and provider-scoped authentication commands"
+    status: accepted
+    paths:
+      - pyjev/cli.py
+      - pyjev/credentials.py
+      - tests/test_cli.py
+      - tests/test_credentials.py
+      - tests/test_provider_capabilities.py
+      - docs/providers.md
+      - docs/authentication.md
+      - docs/cli.md
+    sources:
+      - tl:task-0014
+    contributors:
+      - "@holgern"
+  - kind: docs
+    summary: "Documented provider capabilities, schema 1 compatibility, evaluation workflows, and privacy boundaries for v0.2"
+    status: accepted
+    paths:
+      - README.md
+      - docs/index.md
+      - docs/providers.md
+      - docs/evaluation.md
+      - docs/recording.md
+      - docs/examples.md
+      - examples/README.md
+      - skills/pyjev/SKILL.md
+      - tests/test_docs.py
+    sources:
+      - tl:task-0014
+    contributors:
+      - "@holgern"
+  - kind: added
+    summary: "Added offline-first invoice extraction with bounded source-literal candidates and explicit provider-send opt-in"
+    status: accepted
+    paths:
+      - examples/grounded_extraction.py
+      - tests/test_grounded_extraction.py
+      - docs/examples.md
+      - examples/README.md
+    sources:
+      - tl:task-0014
+    contributors:
+      - "@holgern"
+  - kind: changed
+    summary: "Changed support routing to minimize state and select providers, with confidence policy remaining in Python"
+    status: accepted
+    paths:
+      - examples/support_triage.py
+      - tests/test_support_triage.py
+      - docs/examples.md
+      - examples/README.md
+    sources:
+      - tl:task-0014
+    contributors:
+      - "@holgern"

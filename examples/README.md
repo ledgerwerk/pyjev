@@ -5,11 +5,14 @@ their terminal output without reading the source first.
 
 Set `TYPESAFE_API_KEY` or run `pyjev auth set`, then run from the repository root:
 
+`grounded_extraction.py` starts in offline preview mode. It calls a provider only with the explicit `--send` option, which sends the full input document and candidate list.
+
 ```bash
 python examples/emergency_snack.py
 python examples/haunted_ci.py
 python examples/connect_four.py
 python examples/support_triage.py
+python examples/grounded_extraction.py --show-candidates
 python examples/emoji_jev.py
 python examples/semantic_linter.py pyjev/client.py
 python examples/semantic_linter.py pyjev --threshold 0.80
@@ -20,6 +23,8 @@ python examples/image_localization.py path/to/photo.jpg
 python examples/image_inspection.py path/to/photo.jpg
 python examples/image_compare.py path/to/candidate.jpg path/to/reference.jpg
 ```
+
+`grounded_extraction.py --show-candidates` is a local preview and needs no credentials. Add `--send` only after deciding that the full document and its invoice candidates may be sent to the selected provider.
 
 Jev evaluates **state + a typed question** and returns structured data rather than
 free-form text.
@@ -47,8 +52,8 @@ free-form text.
 
   The selected function source is sent to the configured Jev API. Do not run the example on code you are not permitted to send to that service.
 
-- `support_triage.py` combines intent routing, composite scoring, confidence-gated actions, and speculative fan-out. The `support-triage` bundle asks all six questions in one request, then ordinary Python chooses the handler. Child confidence remains visible, branch-irrelevant answers are ignored, and the printed attention score uses caller-owned normalization and weights.
-  The example is intentionally explainable rather than prescriptive. Thresholds and weights are application policy, and confidence is not a correctness probability.
+- `support_triage.py` asks six questions in one bundle, then applies confidence thresholds, refund and reproducibility boundaries, routing, and score weights in ordinary Python. Low-confidence intent or severity routes to human review; the model never dispatches a handler. The sample sends only a synthetic `message` field. Real applications should project out unrelated or sensitive customer data before sending a request.
+- `grounded_extraction.py` discovers invoice ID literals with Python, adds only those candidates plus an explicit `none` option, and applies local integer normalization. The candidate cap is four and overflow fails rather than truncating. The default preview makes no provider request; `--show-candidates` reveals the literal values locally, and `--send` explicitly sends the full source document and candidates. A confidence threshold controls whether the result is `auto` or `review`; neither action performs an application side effect.
 
 - `emoji_jev.py` is an interactive named-bundle example. Each non-empty message is one request containing a 64-way emoji Choice and side questions for emotion, mood, urgency, energy, reply intent, sarcasm, and jokes. The selected emoji comes from the Choice value, while the same preserved probability distribution supplies the top alternatives. Runtime output includes available token counts, model, request ID, and client-observed elapsed time. No free-form model prose is parsed: Jev supplies typed results, and ordinary Python ranks and formats them.
   This split is intentional. Jev is used as a judgment/decision model, not as a

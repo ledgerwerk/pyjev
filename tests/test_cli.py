@@ -5,8 +5,10 @@ from types import SimpleNamespace
 from typer.testing import CliRunner
 
 import pyjev.cli as cli
+from pyjev.batch import BatchError
 from pyjev.cli import app
 from pyjev.credentials import CredentialError
+from pyjev.evaluation import EvaluationCaseResult, EvaluationReport, save_baseline
 from pyjev.results import ChoiceResult
 
 runner = CliRunner()
@@ -266,6 +268,139 @@ def test_auth_delete_reports_active_environment(monkeypatch):
     assert "secret-key" not in result.output
 
 
+def test_auth_status_liquid_isolated_from_typesafe_environment(monkeypatch) -> None:
+    calls: list[tuple[str, str | None]] = []
+    monkeypatch.setenv("TYPESAFE_API_KEY", "typesafe-secret")
+    monkeypatch.delenv("LIQUID_API_KEY", raising=False)
+
+    def source(provider="typesafe", *, env_name=None):
+        calls.append((provider, env_name))
+        return "missing"
+
+    monkeypatch.setattr(cli, "credential_source", source)
+    result = runner.invoke(app, ["auth", "status", "--provider", "liquid", "--json"])
+
+    assert result.exit_code == cli.EXIT_RUNTIME_ERROR
+    assert calls == [("liquid", "LIQUID_API_KEY")]
+    assert json.loads(result.stdout) == {
+        "credential_source": "missing",
+        "ok": False,
+        "provider": "liquid",
+    }
+    assert "typesafe-secret" not in result.output
+
+
+def test_auth_set_liquid_uses_provider_specific_file_without_echoing_key(monkeypatch, tmp_path: Path) -> None:
+    path = tmp_path / "credentials.d" / "liquid"
+    stored: list[tuple[str, str]] = []
+    monkeypatch.setattr(cli, "credential_file_path", lambda provider="typesafe": path)
+    monkeypatch.setattr(
+        cli,
+        "set_file_api_key",
+        lambda api_key, *, provider="typesafe": stored.append((api_key, provider)) or path,
+    )
+    monkeypatch.setattr(
+        cli, "set_api_key", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("keyring call"))
+    )
+
+    result = runner.invoke(
+        app,
+        ["auth", "set", "--provider", "liquid", "--api-key", "liquid-secret", "--storage", "file"],
+    )
+
+    assert result.exit_code == 0
+    assert stored == [("liquid-secret", "liquid")]
+    assert str(path) in result.output
+    assert "liquid-secret" not in result.output
+
+
+def test_auth_delete_liquid_does_not_delete_typesafe_and_hides_credentials(monkeypatch) -> None:
+    deleted: list[str] = []
+    monkeypatch.setattr(cli, "delete_api_key", lambda provider="typesafe": deleted.append(provider) or True)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "typesafe-secret")
+    monkeypatch.setenv("LIQUID_API_KEY", "liquid-secret")
+
+    result = runner.invoke(app, ["auth", "delete", "--provider", "liquid", "--json"])
+
+    assert result.exit_code == 0
+    assert deleted == ["liquid"]
+    assert json.loads(result.stdout) == {
+        "environment_credential_active": True,
+        "provider": "liquid",
+        "removed": True,
+    }
+    assert "typesafe-secret" not in result.output
+    assert "liquid-secret" not in result.output
+
+
+def test_auth_test_liquid_uses_requested_provider_and_never_outputs_key(monkeypatch) -> None:
+    construction: dict[str, object] = {}
+    monkeypatch.setattr(cli, "credential_source", lambda provider="typesafe", **kwargs: "environment")
+
+    class FakeLiquidEngine:
+        def __init__(self, *, provider, model):
+            construction.update(provider=provider, model=model)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return None
+
+        def noul(self, question, *, state):
+            assert question == "Is this an authentication test?"
+            assert state == "authentication test"
+            return SimpleNamespace(model="liquid-test-model")
+
+    monkeypatch.setattr(cli, "DecisionEngine", FakeLiquidEngine)
+    result = runner.invoke(
+        app,
+        ["auth", "test", "--provider", "liquid", "--model", "liquid-model", "--json"],
+    )
+
+    assert result.exit_code == 0
+    assert construction == {"provider": "liquid", "model": "liquid-model"}
+    assert json.loads(result.stdout) == {
+        "credential_source": "environment",
+        "model": "liquid-test-model",
+        "ok": True,
+        "provider": "liquid",
+    }
+    assert "liquid-secret" not in result.output
+
+
+def test_auth_test_liquid_redacts_provider_authentication_error(monkeypatch) -> None:
+    secret = "liquid-secret"
+    monkeypatch.setattr(cli, "credential_source", lambda provider="typesafe", **kwargs: "environment")
+
+    class RejectingLiquidEngine:
+        def __init__(self, *, provider, model):
+            del provider, model
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return None
+
+        def noul(self, question, *, state):
+            del question, state
+            raise cli.TypeSafeAuthenticationError(401, {}, None, secret)
+
+    monkeypatch.setattr(cli, "DecisionEngine", RejectingLiquidEngine)
+    result = runner.invoke(app, ["auth", "test", "--provider", "liquid", "--model", "model", "--json"])
+
+    assert result.exit_code == cli.EXIT_RUNTIME_ERROR
+    assert json.loads(result.stdout) == {
+        "credential_source": "environment",
+        "error": "Authentication failed for provider 'liquid'.",
+        "ok": False,
+        "provider": "liquid",
+        "status": "rejected",
+    }
+    assert secret not in result.output
+
+
 def test_auth_status_handles_credential_file_error(monkeypatch):
     monkeypatch.setattr(
         cli,
@@ -450,7 +585,7 @@ def test_run_supports_structured_pluck(monkeypatch):
     monkeypatch.setattr(
         cli,
         "_run_api",
-        lambda action, *, model=None: {"answers": {"intent": {"value": "billing"}}},
+        lambda action, *, model=None, provider=None: {"answers": {"intent": {"value": "billing"}}},
     )
     result = runner.invoke(
         app,
@@ -545,9 +680,757 @@ def test_text_structured_named_decision_remains_cli_executable(tmp_path: Path, m
     monkeypatch.setattr(
         cli,
         "_run_api",
-        lambda action, *, model=None: FakeChoiceJev().choice(None, state=None, choices=None),
+        lambda action, *, model=None, provider=None: FakeChoiceJev().choice(None, state=None, choices=None),
     )
 
     result = runner.invoke(app, ["decide", "route", "--config", str(config), "--state", "ticket"])
     assert result.exit_code == 0
     assert "choice=engineering" in result.stdout
+
+
+def _decision_test_files(tmp_path: Path) -> tuple[Path, Path]:
+    config = tmp_path / ".pyjev.toml"
+    config.write_text(
+        "[pyjev]\nschema = 1\n\n"
+        '[decision.route]\ntype = "choice"\nquestion = "Choose a route"\n\n'
+        '[decision.route.options]\nyes = "Yes"\nno = "No"\n',
+        encoding="utf-8",
+    )
+    dataset = tmp_path / "cases.jsonl"
+    dataset.write_text(
+        "\n".join(
+            [
+                json.dumps({"id": "case-1", "state": {"ticket": "a"}, "expected": "yes", "tags": ["smoke"]}),
+                json.dumps({"id": "case-2", "state": {"ticket": "b"}, "expected": "no", "tags": ["slow"]}),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return config, dataset
+
+
+def _evaluation_report(
+    *,
+    case_ids: tuple[str, ...],
+    accuracy: float,
+    provider: str = "liquid",
+    model: str = "d1.2",
+    failed: bool = False,
+) -> EvaluationReport:
+    error = (
+        BatchError("worker_error", "RuntimeError", "Worker failed; exception details are omitted.") if failed else None
+    )
+    case_results = tuple(
+        EvaluationCaseResult(
+            id=case_id,
+            expected="yes",
+            prediction=None if failed else "yes",
+            correct=None if failed else True,
+            error=error,
+        )
+        for case_id in case_ids
+    )
+    return EvaluationReport(
+        decision_name="route",
+        contract_hash="contract-hash",
+        provider=provider,
+        model=model,
+        binding_hash="binding-hash",
+        dataset_hash="dataset-hash",
+        policy_hash=None,
+        case_count=len(case_ids),
+        usage={"input_tokens": 1, "output_tokens": 2, "total_tokens": 3},
+        metrics={"case_count": len(case_ids), "accuracy": accuracy},
+        case_results=case_results,
+    )
+
+
+def _fake_dataset_evaluator(monkeypatch, report: EvaluationReport, captured: dict | None = None) -> None:
+    async def evaluate(decision, dataset, profile, **kwargs):
+        if captured is not None:
+            captured.update(
+                decision=decision,
+                dataset=dataset,
+                profile=profile,
+                kwargs=kwargs,
+            )
+        return report
+
+    monkeypatch.setattr(cli, "_evaluate_dataset_async", evaluate)
+
+
+def test_decision_test_reports_selected_cases_as_markdown(tmp_path: Path, monkeypatch) -> None:
+    config, dataset = _decision_test_files(tmp_path)
+    captured = {}
+    report = _evaluation_report(case_ids=("case-1",), accuracy=1.0)
+    _fake_dataset_evaluator(monkeypatch, report, captured)
+
+    result = runner.invoke(
+        app,
+        [
+            "decision",
+            "test",
+            "route",
+            "--dataset",
+            str(dataset),
+            "--config",
+            str(config),
+            "--provider",
+            "liquid",
+            "--model",
+            "d1.2",
+            "--concurrency",
+            "2",
+            "--tag",
+            "smoke",
+            "--case",
+            "case-1",
+            "--fail-fast",
+            "--markdown",
+            "--include-cases",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "# Evaluation report: route" in result.stdout
+    assert "case-1" in result.stdout
+    assert "case-2" not in result.stdout
+    assert captured["profile"].name == "liquid"
+    assert captured["decision"].model == "d1.2"
+    assert [case.id for case in captured["dataset"].cases] == ["case-1"]
+    assert captured["kwargs"]["concurrency"] == 2
+    assert captured["kwargs"]["fail_fast"]
+
+
+def test_decision_test_applies_explicit_named_policy_and_configured_provider(tmp_path: Path, monkeypatch) -> None:
+    config, dataset = _decision_test_files(tmp_path)
+    config.write_text(
+        '[pyjev]\nschema = 2\ndefault_provider = "typesafe"\n\n'
+        '[decision.route]\ntype = "choice"\nquestion = "Choose a route"\npolicy = "production"\n\n'
+        '[decision.route.options]\nyes = "Yes"\nno = "No"\n\n'
+        '[policy.production]\ntype = "confidence"\nminimum = 0.7\n\n'
+        '[policy.strict]\ntype = "confidence"\nminimum = 0.9\n',
+        encoding="utf-8",
+    )
+    captured = {}
+    report = _evaluation_report(case_ids=("case-1", "case-2"), accuracy=1.0, provider="typesafe")
+    _fake_dataset_evaluator(monkeypatch, report, captured)
+
+    result = runner.invoke(
+        app,
+        ["decision", "test", "route", "--dataset", str(dataset), "--config", str(config), "--policy", "strict"],
+    )
+
+    assert result.exit_code == 0
+    assert captured["profile"].name == "typesafe"
+    assert captured["kwargs"]["policy"].minimum == 0.9
+
+
+def test_decision_test_execution_failure_exits_one_with_json_report(tmp_path: Path, monkeypatch) -> None:
+    config, dataset = _decision_test_files(tmp_path)
+    _fake_dataset_evaluator(monkeypatch, _evaluation_report(case_ids=("case-1",), accuracy=0.0, failed=True))
+
+    result = runner.invoke(
+        app,
+        ["decision", "test", "route", "--dataset", str(dataset), "--config", str(config), "--json", "--include-cases"],
+    )
+
+    assert result.exit_code == cli.EXIT_RUNTIME_ERROR
+    payload = json.loads(result.stdout)
+    assert payload["case_results"][0]["error"]["kind"] == "worker_error"
+    assert "sensitive" not in result.stdout
+
+
+def test_decision_test_quality_failure_exits_four_and_keeps_json_valid(tmp_path: Path, monkeypatch) -> None:
+    config, dataset = _decision_test_files(tmp_path)
+    _fake_dataset_evaluator(monkeypatch, _evaluation_report(case_ids=("case-1",), accuracy=0.5))
+
+    result = runner.invoke(
+        app,
+        [
+            "decision",
+            "test",
+            "route",
+            "--dataset",
+            str(dataset),
+            "--config",
+            str(config),
+            "--json",
+            "--min-accuracy",
+            "0.8",
+        ],
+    )
+
+    assert result.exit_code == cli.EXIT_QUALITY
+    assert json.loads(result.stdout)["metrics"]["accuracy"] == 0.5
+    assert "Quality assertion failed" in result.output
+
+
+def _save_cli_diff_baseline(path: Path, *, correct: bool, accuracy: float) -> Path:
+    report = EvaluationReport(
+        decision_name="route",
+        contract_hash="contract-hash",
+        provider="typesafe",
+        model="diff-model",
+        binding_hash="binding-hash",
+        dataset_hash="same-dataset",
+        policy_hash=None,
+        case_count=1,
+        usage={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        metrics={"accuracy": accuracy},
+        case_results=(
+            EvaluationCaseResult(
+                id="case-1",
+                expected="yes",
+                prediction="yes" if correct else "no",
+                correct=correct,
+            ),
+        ),
+    )
+    return save_baseline(path, report)
+
+
+def _cli_diff_paths(
+    tmp_path: Path,
+    *,
+    before_correct: bool,
+    after_correct: bool,
+    before_accuracy: float,
+    after_accuracy: float,
+) -> tuple[Path, Path]:
+    before = _save_cli_diff_baseline(tmp_path / "before.json", correct=before_correct, accuracy=before_accuracy)
+    after = _save_cli_diff_baseline(tmp_path / "after.json", correct=after_correct, accuracy=after_accuracy)
+    return before, after
+
+
+def test_decision_diff_fail_on_regression_exits_four_with_json(tmp_path: Path) -> None:
+    before, after = _cli_diff_paths(
+        tmp_path,
+        before_correct=True,
+        after_correct=False,
+        before_accuracy=1.0,
+        after_accuracy=0.0,
+    )
+
+    result = runner.invoke(app, ["decision", "diff", str(before), str(after), "--json", "--fail-on-regression"])
+
+    assert result.exit_code == cli.EXIT_QUALITY
+    assert json.loads(result.stdout)["summary"]["regressed"] == 1
+    assert "Quality assertion failed" in result.output
+
+
+def test_decision_diff_max_regressions_assertion_exits_four(tmp_path: Path) -> None:
+    before, after = _cli_diff_paths(
+        tmp_path,
+        before_correct=True,
+        after_correct=False,
+        before_accuracy=1.0,
+        after_accuracy=0.0,
+    )
+
+    result = runner.invoke(app, ["decision", "diff", str(before), str(after), "--max-regressions", "0"])
+
+    assert result.exit_code == cli.EXIT_QUALITY
+    assert "regressions 1 exceed maximum 0" in result.output
+
+
+def test_decision_diff_minimum_accuracy_delta_assertion_exits_four(tmp_path: Path) -> None:
+    before, after = _cli_diff_paths(
+        tmp_path,
+        before_correct=True,
+        after_correct=True,
+        before_accuracy=0.8,
+        after_accuracy=0.7,
+    )
+
+    result = runner.invoke(app, ["decision", "diff", str(before), str(after), "--min-accuracy-delta", "0"])
+
+    assert result.exit_code == cli.EXIT_QUALITY
+    assert "accuracy delta -0.100 is below required +0.000" in result.output
+
+
+def test_decision_diff_successful_comparison_exits_zero(tmp_path: Path) -> None:
+    before, after = _cli_diff_paths(
+        tmp_path,
+        before_correct=False,
+        after_correct=True,
+        before_accuracy=0.25,
+        after_accuracy=0.75,
+    )
+
+    result = runner.invoke(
+        app,
+        [
+            "decision",
+            "diff",
+            str(before),
+            str(after),
+            "--markdown",
+            "--include-cases",
+            "--tolerance",
+            "0.1",
+            "--metric-tolerance",
+            "accuracy=0.05",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "# Evaluation diff: route" in result.stdout
+    assert "| Improved | 1 |" in result.stdout
+    assert "case-1" in result.stdout
+
+
+def _decision_check_report(dataset_identity: str, *, regressed: bool) -> EvaluationReport:
+    case_results = (
+        EvaluationCaseResult(
+            id="case-1",
+            expected="yes",
+            prediction="no" if regressed else "yes",
+            correct=not regressed,
+        ),
+        EvaluationCaseResult(id="case-2", expected="no", prediction="no", correct=True),
+    )
+    return EvaluationReport(
+        decision_name="route",
+        contract_hash="contract-hash",
+        provider="typesafe",
+        model="check-model",
+        binding_hash="binding-hash",
+        dataset_hash=dataset_identity,
+        policy_hash=None,
+        case_count=2,
+        usage={"input_tokens": 2, "output_tokens": 2, "total_tokens": 4},
+        metrics={"case_count": 2, "accuracy": 0.5 if regressed else 1.0},
+        case_results=case_results,
+    )
+
+
+def _decision_check_files(tmp_path: Path) -> tuple[Path, Path, Path]:
+    config, dataset_path = _decision_test_files(tmp_path)
+    _, dataset, _, _, _ = cli._prepare_evaluation_request(
+        "route",
+        dataset_path,
+        config,
+        provider=None,
+        model=None,
+        policy_name=None,
+        tags=None,
+        case_ids=None,
+        min_accuracy=None,
+        max_error_rate=None,
+        images=False,
+    )
+    baseline = save_baseline(
+        tmp_path / "baseline.json",
+        _decision_check_report(cli.dataset_hash(dataset), regressed=False),
+    )
+    return config, dataset_path, baseline
+
+
+def test_decision_check_quality_failure_returns_four_with_summary(tmp_path: Path, monkeypatch) -> None:
+    config, dataset, baseline = _decision_check_files(tmp_path)
+    _, selected_dataset, _, _, _ = cli._prepare_evaluation_request(
+        "route",
+        dataset,
+        config,
+        provider=None,
+        model=None,
+        policy_name=None,
+        tags=None,
+        case_ids=None,
+        min_accuracy=None,
+        max_error_rate=None,
+        images=False,
+    )
+    report = _decision_check_report(cli.dataset_hash(selected_dataset), regressed=True)
+    _fake_dataset_evaluator(monkeypatch, report)
+
+    result = runner.invoke(
+        app,
+        [
+            "decision",
+            "check",
+            "route",
+            "--dataset",
+            str(dataset),
+            "--baseline",
+            str(baseline),
+            "--config",
+            str(config),
+            "--json",
+            "--fail-on-regression",
+        ],
+    )
+
+    assert result.exit_code == cli.EXIT_QUALITY
+    assert json.loads(result.stdout)["summary"]["regressed"] == 1
+    assert "Quality assertion failed" in result.output
+
+
+def test_decision_check_success_returns_compact_summary(tmp_path: Path, monkeypatch) -> None:
+    config, dataset, baseline = _decision_check_files(tmp_path)
+    _, selected_dataset, _, _, _ = cli._prepare_evaluation_request(
+        "route",
+        dataset,
+        config,
+        provider=None,
+        model=None,
+        policy_name=None,
+        tags=None,
+        case_ids=None,
+        min_accuracy=None,
+        max_error_rate=None,
+        images=False,
+    )
+    _fake_dataset_evaluator(monkeypatch, _decision_check_report(cli.dataset_hash(selected_dataset), regressed=False))
+
+    result = runner.invoke(
+        app,
+        ["decision", "check", "route", "--dataset", str(dataset), "--baseline", str(baseline), "--config", str(config)],
+    )
+
+    assert result.exit_code == 0
+    assert "Regressed: 0" in result.stdout
+    assert "Improved: 0" in result.stdout
+    assert "case-1" not in result.stdout
+
+
+def test_decision_check_rejects_stale_baseline_before_evaluation(tmp_path: Path, monkeypatch) -> None:
+    config, dataset, baseline = _decision_check_files(tmp_path)
+    save_baseline(baseline, _decision_check_report("stale-dataset", regressed=False))
+    captured: dict = {}
+    _fake_dataset_evaluator(monkeypatch, _decision_check_report("stale-dataset", regressed=False), captured)
+
+    result = runner.invoke(
+        app,
+        ["decision", "check", "route", "--dataset", str(dataset), "--baseline", str(baseline), "--config", str(config)],
+    )
+
+    assert result.exit_code == 2
+    assert "different evaluation dataset" in " ".join(result.output.replace("│", " ").split())
+    assert captured == {}
+
+
+def _decision_calibration_files(tmp_path: Path) -> tuple[Path, Path, str]:
+    config, dataset_path = _decision_test_files(tmp_path)
+    _, dataset, _, _, _ = cli._prepare_evaluation_request(
+        "route",
+        dataset_path,
+        config,
+        provider=None,
+        model=None,
+        policy_name=None,
+        tags=None,
+        case_ids=None,
+        min_accuracy=None,
+        max_error_rate=None,
+        images=False,
+    )
+    return config, dataset_path, cli.dataset_hash(dataset)
+
+
+def _decision_calibration_report(dataset_identity: str, *, all_incorrect: bool = False) -> EvaluationReport:
+    return EvaluationReport(
+        decision_name="route",
+        contract_hash="contract-hash",
+        provider="typesafe",
+        model="calibration-model",
+        binding_hash="binding-hash",
+        dataset_hash=dataset_identity,
+        policy_hash=None,
+        case_count=2,
+        usage={"input_tokens": 2, "output_tokens": 2, "total_tokens": 4},
+        metrics={"accuracy": 0.0 if all_incorrect else 0.5},
+        case_results=(
+            EvaluationCaseResult(
+                id="case-1",
+                expected="yes",
+                prediction="no" if all_incorrect else "yes",
+                confidence=0.9,
+                correct=not all_incorrect,
+            ),
+            EvaluationCaseResult(
+                id="case-2",
+                expected="no",
+                prediction="yes",
+                confidence=0.4,
+                correct=False,
+            ),
+        ),
+    )
+
+
+def test_decision_calibrate_writes_policy_artifact_without_changing_config(tmp_path: Path, monkeypatch) -> None:
+    config, dataset, dataset_identity = _decision_calibration_files(tmp_path)
+    report = _decision_calibration_report(dataset_identity)
+    _fake_dataset_evaluator(monkeypatch, report)
+    original_config = config.read_bytes()
+    policy_artifact = tmp_path / "artifacts" / "route-policy.json"
+
+    result = runner.invoke(
+        app,
+        [
+            "decision",
+            "calibrate",
+            "route",
+            "--dataset",
+            str(dataset),
+            "--config",
+            str(config),
+            "--target-error-rate",
+            "0",
+            "--min-accepted",
+            "1",
+            "--json",
+            "--policy-output",
+            str(policy_artifact),
+            "--policy-name",
+            "route-confidence",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert json.loads(result.stdout)["selected_threshold"] == 0.9
+    artifact = json.loads(policy_artifact.read_text(encoding="utf-8"))
+    assert artifact["name"] == "route-confidence"
+    assert artifact["policy"] == {"type": "confidence", "minimum": 0.9}
+    assert artifact["calibration"]["accepted_count"] == 1
+    assert config.read_bytes() == original_config
+
+
+def test_decision_calibrate_unattainable_target_returns_four_without_artifact(tmp_path: Path, monkeypatch) -> None:
+    config, dataset, dataset_identity = _decision_calibration_files(tmp_path)
+    report = _decision_calibration_report(dataset_identity, all_incorrect=True)
+    _fake_dataset_evaluator(monkeypatch, report)
+    policy_artifact = tmp_path / "unattainable-policy.json"
+
+    result = runner.invoke(
+        app,
+        [
+            "decision",
+            "calibrate",
+            "route",
+            "--dataset",
+            str(dataset),
+            "--config",
+            str(config),
+            "--target-error-rate",
+            "0",
+            "--policy-output",
+            str(policy_artifact),
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == cli.EXIT_QUALITY
+    assert json.loads(result.stdout)["status"] == "target_error_unattainable"
+    assert not policy_artifact.exists()
+
+
+def test_decision_calibrate_refuses_to_overwrite_config(tmp_path: Path, monkeypatch) -> None:
+    config, dataset, dataset_identity = _decision_calibration_files(tmp_path)
+    captured: dict = {}
+    _fake_dataset_evaluator(monkeypatch, _decision_calibration_report(dataset_identity), captured)
+    original_config = config.read_bytes()
+
+    result = runner.invoke(
+        app,
+        [
+            "decision",
+            "calibrate",
+            "route",
+            "--dataset",
+            str(dataset),
+            "--config",
+            str(config),
+            "--target-error-rate",
+            "0",
+            "--policy-output",
+            str(config),
+        ],
+    )
+
+    assert result.exit_code == 2
+    assert "must not overwrite the config or dataset" in " ".join(result.output.replace("│", " ").split())
+    assert captured == {}
+    assert config.read_bytes() == original_config
+
+
+def _decision_benchmark_report(provider: str, dataset_identity: str) -> EvaluationReport:
+    return EvaluationReport(
+        decision_name="route",
+        contract_hash="contract-hash",
+        provider=provider,
+        model=f"{provider}-model",
+        binding_hash=f"{provider}-binding",
+        dataset_hash=dataset_identity,
+        policy_hash=None,
+        case_count=2,
+        usage={"input_tokens": 4, "output_tokens": 2, "total_tokens": 6},
+        metrics={"case_count": 2, "accuracy": 1.0},
+        case_results=(
+            EvaluationCaseResult(id="case-1", expected="yes", prediction="yes", correct=True),
+            EvaluationCaseResult(id="case-2", expected="no", prediction="no", correct=True),
+        ),
+    )
+
+
+def test_decision_benchmark_runs_only_explicitly_selected_providers(tmp_path: Path, monkeypatch) -> None:
+    config, dataset, _ = _decision_calibration_files(tmp_path)
+    executed: list[str] = []
+
+    async def evaluate(decision, evaluation_dataset, profile, **kwargs):
+        executed.append(profile.name)
+        return _decision_benchmark_report(profile.name, cli.dataset_hash(evaluation_dataset))
+
+    monkeypatch.setattr(cli, "_evaluate_dataset_async", evaluate)
+    result = runner.invoke(
+        app,
+        [
+            "decision",
+            "benchmark",
+            "route",
+            "--dataset",
+            str(dataset),
+            "--config",
+            str(config),
+            "--provider",
+            "typesafe",
+            "--provider",
+            "liquid",
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert executed == ["typesafe", "liquid"]
+    runs = json.loads(result.stdout)["runs"]
+    assert [run["provider"] for run in runs] == ["typesafe", "liquid"]
+    assert all(run["usage"]["total_tokens"] == 6 for run in runs)
+    assert all(run["client_observed_latency"]["scope"] == "evaluation_end_to_end" for run in runs)
+
+
+def test_decision_benchmark_requires_explicit_provider_without_default_fallback(tmp_path: Path, monkeypatch) -> None:
+    config, dataset, _ = _decision_calibration_files(tmp_path)
+    executed: list[str] = []
+
+    async def evaluate(decision, evaluation_dataset, profile, **kwargs):
+        executed.append(profile.name)
+        return _decision_benchmark_report(profile.name, cli.dataset_hash(evaluation_dataset))
+
+    monkeypatch.setattr(cli, "_evaluate_dataset_async", evaluate)
+    result = runner.invoke(
+        app,
+        ["decision", "benchmark", "route", "--dataset", str(dataset), "--config", str(config)],
+    )
+
+    assert result.exit_code == 2
+    assert "Specify at least one provider explicitly" in result.output
+    assert executed == []
+
+
+def test_decision_benchmark_does_not_fallback_after_explicit_provider_failure(tmp_path: Path, monkeypatch) -> None:
+    config, dataset, _ = _decision_calibration_files(tmp_path)
+    executed: list[str] = []
+
+    async def evaluate(decision, evaluation_dataset, profile, **kwargs):
+        executed.append(profile.name)
+        raise CredentialError("provider credential unavailable")
+
+    monkeypatch.setattr(cli, "_evaluate_dataset_async", evaluate)
+    result = runner.invoke(
+        app,
+        [
+            "decision",
+            "benchmark",
+            "route",
+            "--dataset",
+            str(dataset),
+            "--config",
+            str(config),
+            "--provider",
+            "liquid",
+        ],
+    )
+
+    assert result.exit_code == cli.EXIT_RUNTIME_ERROR
+    assert executed == ["liquid"]
+
+
+def test_provider_list_and_show_report_capabilities_as_json() -> None:
+    listed = runner.invoke(app, ["provider", "list", "--json"])
+    assert listed.exit_code == 0
+    profiles = json.loads(listed.stdout)
+    assert [profile["name"] for profile in profiles] == ["liquid", "typesafe"]
+    liquid = next(profile for profile in profiles if profile["name"] == "liquid")
+    assert liquid["primitives"] == ["choice", "noul", "score"]
+    assert liquid["model_listing"] is False
+    assert "api_key" not in liquid
+
+    shown = runner.invoke(app, ["provider", "show", "liquid", "--json"])
+    assert shown.exit_code == 0
+    assert json.loads(shown.stdout) == cli.get_provider_profile("liquid").to_dict()
+
+    human = runner.invoke(app, ["provider", "show", "liquid"])
+    assert human.exit_code == 0
+    assert "capabilities.model_listing: False" in human.stdout
+
+
+def test_provider_option_selects_the_requested_engine(monkeypatch) -> None:
+    construction: dict[str, object] = {}
+
+    class FakeEngine:
+        def __init__(self, *, provider, model):
+            construction.update(provider=provider, model=model)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return None
+
+        def choice(self, question, *, state, choices):
+            del question, state, choices
+            return ChoiceResult(
+                value="first",
+                confidence=0.9,
+                probabilities={"first": 0.9, "second": 0.1},
+                model="engine-model",
+                usage={},
+                raw={"choice": "first"},
+            )
+
+    monkeypatch.setattr(cli, "DecisionEngine", FakeEngine)
+    result = runner.invoke(
+        app,
+        [
+            "choice",
+            "Pick one",
+            "--option",
+            "first",
+            "--option",
+            "second",
+            "--state",
+            "sample",
+            "--provider",
+            "liquid",
+            "--model",
+            "liquid-model",
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert construction == {"provider": "liquid", "model": "liquid-model"}
+    assert json.loads(result.stdout)["choice"] == "first"
+
+
+def test_models_rejects_profiles_without_verified_model_listing(monkeypatch) -> None:
+    def unexpected_engine(**kwargs):
+        raise AssertionError(f"provider adapter must not be constructed: {kwargs}")
+
+    monkeypatch.setattr(cli, "DecisionEngine", unexpected_engine)
+    result = runner.invoke(app, ["models", "--provider", "liquid"])
+
+    assert result.exit_code == cli.EXIT_USAGE
+    assert "does not support model listing" in result.output

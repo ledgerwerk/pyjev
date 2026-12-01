@@ -5,6 +5,8 @@ import pyjev.recipes as recipes
 
 def test_secondary_recipes_are_exported_from_the_recipe_package():
     expected = {
+        "AsyncEvaluator",
+        "SyncEvaluator",
         "build_classify",
         "classify",
         "aclassify",

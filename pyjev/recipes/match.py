@@ -5,10 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from ..client import AsyncJev, Jev
 from ..decisions import ChoiceDecision, decision_to_dict
 from ..results import ChoiceResult
-from ._common import probability, threshold, validate_model
+from ._common import AsyncEvaluator, SyncEvaluator, probability, threshold, validate_model
 
 MATCH_OPTIONS = {
     "same": "Both records refer to the same entity.",
@@ -104,22 +103,22 @@ def interpret_match(plan: MatchPlan, result: ChoiceResult) -> MatchResult:
     return MatchResult(result.value, confidence, probabilities, action, result)
 
 
-def execute_match(jev: Jev, plan: MatchPlan) -> MatchResult:
+def execute_match(jev: SyncEvaluator, plan: MatchPlan) -> MatchResult:
     result = jev.evaluate(plan.decision, state=plan.state)
     if not isinstance(result, ChoiceResult):
-        raise TypeError("Jev.evaluate returned an unexpected result for match")
+        raise TypeError("sync evaluator returned an unexpected result for match")
     return interpret_match(plan, result)
 
 
-async def aexecute_match(jev: AsyncJev, plan: MatchPlan) -> MatchResult:
+async def aexecute_match(jev: AsyncEvaluator, plan: MatchPlan) -> MatchResult:
     result = await jev.evaluate(plan.decision, state=plan.state)
     if not isinstance(result, ChoiceResult):
-        raise TypeError("AsyncJev.evaluate returned an unexpected result for match")
+        raise TypeError("async evaluator returned an unexpected result for match")
     return interpret_match(plan, result)
 
 
 def match(
-    jev: Jev,
+    jev: SyncEvaluator,
     left: str,
     right: str,
     *,
@@ -133,7 +132,7 @@ def match(
 
 
 async def amatch(
-    jev: AsyncJev,
+    jev: AsyncEvaluator,
     left: str,
     right: str,
     *,

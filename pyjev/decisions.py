@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, TypeAlias
 
 from .content import Entry
+from .paths import PathSyntaxError, parse_path
 from .providers.profiles import (
     BUILTIN_PROVIDER_PROFILES,
     SYSTEM_ONE_CAPABILITIES,
@@ -477,6 +478,11 @@ def _state_contract(table: dict[str, Any], path: Path, name: str) -> StateContra
             raise _error(path, name, "state_include", "must contain only nonempty path strings")
         if len(raw_include) != len(set(raw_include)):
             raise _error(path, name, "state_include", "must not contain duplicate paths")
+        for include_path in raw_include:
+            try:
+                parse_path(include_path, label="state include path")
+            except PathSyntaxError as exc:
+                raise _error(path, name, "state_include", str(exc)) from exc
         state_include = tuple(raw_include)
 
     if state_schema is None and state_include is None:

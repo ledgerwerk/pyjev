@@ -1,5 +1,6 @@
 """Inspectable, typed semantic recipes built from pyjev decisions."""
 
+from ._common import AsyncEvaluator, SyncEvaluator
 from .classify import (
     OTHER_LABEL,
     ClassifiedLabel,
@@ -104,6 +105,8 @@ from .verify import (
 )
 
 __all__ = [
+    "AsyncEvaluator",
+    "SyncEvaluator",
     "OTHER_LABEL",
     "ClassifiedLabel",
     "ClassifyPlan",

@@ -1,0 +1,73 @@
+{
+  "candidate_count": 2,
+  "candidates": [
+    {
+      "additions": 3828,
+      "deletions": 553,
+      "patch_file": "a5d075a.patch",
+      "patch_sha256": "0ebee5bb8df93004d0c9553a892024654d9194047dda7d77adc4e64398edde27",
+      "paths": [
+        "pyjev/__init__.py",
+        "pyjev/client.py",
+        "pyjev/compile.py",
+        "pyjev/content.py",
+        "pyjev/credentials.py",
+        "pyjev/decisions.py",
+        "pyjev/engine.py",
+        "pyjev/providers/__init__.py",
+        "pyjev/providers/base.py",
+        "pyjev/providers/capabilities.py",
+        "pyjev/providers/profiles.py",
+        "pyjev/providers/registry.py",
+        "pyjev/providers/system_one.py",
+        "pyjev/providers/typesafe.py",
+        "pyjev/questions.py",
+        "tests/test_async_engine.py",
+        "tests/test_client.py",
+        "tests/test_compile.py",
+        "tests/test_content.py",
+        "tests/test_credentials.py",
+        "tests/test_decisions.py",
+        "tests/test_engine.py",
+        "tests/test_images.py",
+        "tests/test_provider_capabilities.py",
+        "tests/test_provider_liquid_profile.py",
+        "tests/test_provider_registry.py",
+        "tests/test_questions.py",
+        "tests/test_schema2_config.py",
+        "tests/test_v020_compatibility.py"
+      ],
+      "sha": "a5d075aa69486fe395715a2656de1bd850c2592c",
+      "short_sha": "a5d075a",
+      "source_ref": "git:a5d075aa69486fe395715a2656de1bd850c2592c"
+    },
+    {
+      "additions": 672,
+      "deletions": 26,
+      "patch_file": "e78752f.patch",
+      "patch_sha256": "00c5ac47a2617b2b3324628a353d92b73676ae7e93e754f63d2b10ccf2f6e7c6",
+      "paths": [
+        "pyjev/__init__.py",
+        "pyjev/compile.py",
+        "pyjev/decisions.py",
+        "pyjev/engine.py",
+        "pyjev/identity.py",
+        "pyjev/state.py",
+        "tests/test_compile.py",
+        "tests/test_identity.py",
+        "tests/test_state_contracts.py"
+      ],
+      "sha": "e78752f3eefe78b3fc1046737bedadc218dd154c",
+      "short_sha": "e78752f",
+      "source_ref": "git:e78752f3eefe78b3fc1046737bedadc218dd154c"
+    }
+  ],
+  "git_base_ref": "3ab5757a3d8e4c54de3975c2f88cf36ede3b6d56",
+  "git_base_sha": "3ab5757a3d8e4c54de3975c2f88cf36ede3b6d56",
+  "git_head_ref": "e78752f3eefe78b3fc1046737bedadc218dd154c",
+  "git_head_sha": "e78752f3eefe78b3fc1046737bedadc218dd154c",
+  "include_merges": "nontrivial",
+  "object_type": "git_evidence_manifest",
+  "release_version": "v0.2.0",
+  "schema_version": 1
+}

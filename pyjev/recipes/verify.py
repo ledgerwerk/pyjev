@@ -8,9 +8,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from ..client import AsyncJev, Jev
 from ..decisions import BundleDecision, ChoiceDecision, decision_to_dict
 from ..results import BundleResult, ChoiceResult
+from ._common import AsyncEvaluator, SyncEvaluator
 
 _ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}\Z")
 _NO_SOURCE = "__none__"
@@ -286,24 +286,24 @@ def interpret_verify(plan: VerifyPlan, decision: BundleResult) -> VerifyResult:
     return VerifyResult(tuple(results), summary, decision)
 
 
-def execute_verify(jev: Jev, plan: VerifyPlan) -> VerifyResult:
+def execute_verify(jev: SyncEvaluator, plan: VerifyPlan) -> VerifyResult:
     """Execute a prepared verify plan through the supplied sync client."""
     result = jev.evaluate(plan.decision, state=plan.state)
     if not isinstance(result, BundleResult):
-        raise TypeError("Jev.evaluate returned a non-bundle result for a verify plan")
+        raise TypeError("sync evaluator returned a non-bundle result for a verify plan")
     return interpret_verify(plan, result)
 
 
-async def aexecute_verify(jev: AsyncJev, plan: VerifyPlan) -> VerifyResult:
+async def aexecute_verify(jev: AsyncEvaluator, plan: VerifyPlan) -> VerifyResult:
     """Native async counterpart to :func:`execute_verify`."""
     result = await jev.evaluate(plan.decision, state=plan.state)
     if not isinstance(result, BundleResult):
-        raise TypeError("AsyncJev.evaluate returned a non-bundle result for a verify plan")
+        raise TypeError("async evaluator returned a non-bundle result for a verify plan")
     return interpret_verify(plan, result)
 
 
 def verify(
-    jev: Jev,
+    jev: SyncEvaluator,
     claims: Sequence[Claim | str | tuple[str, str]],
     evidence: Sequence[Evidence | str | tuple[str, str]],
     *,
@@ -317,7 +317,7 @@ def verify(
 
 
 async def averify(
-    jev: AsyncJev,
+    jev: AsyncEvaluator,
     claims: Sequence[Claim | str | tuple[str, str]],
     evidence: Sequence[Evidence | str | tuple[str, str]],
     *,

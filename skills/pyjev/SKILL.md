@@ -35,12 +35,24 @@ Validation and compilation are offline. They do not need credentials and do not
 contact the Jev API. Inspect the compiled request, schema marker, and
 specification fingerprint before executing a decision.
 
+## Provider and capability checks
+
+Schema 1 and the legacy `Jev` API retain their TypeSafe defaults. For schema 2 or a provider change, inspect profiles and select the provider explicitly:
+
+```bash
+pyjev provider list --json
+pyjev provider show typesafe --json
+pyjev provider show liquid --json
+```
+
+Use only capabilities displayed for the selected adapter. A configured endpoint does not imply support for every primitive, image, bundle, or model listing operation. Specify `--provider` on execution and evaluation commands when selecting a profile; PyJev never switches providers after an error. `models --provider` is available only when that adapter advertises model listing.
+
 ## Execute deliberately
 
 Execute only after validation and offline compilation succeed:
 
 ```bash
-echo '...' | pyjev decide DECISION --json
+echo '...' | pyjev decide DECISION --provider typesafe --json
 ```
 
 Use `--config` when the declaration is not found by normal discovery. Preserve
@@ -64,7 +76,33 @@ failure.
 Use normal Python for exact rules, legal-action filtering, permissions, and
 other deterministic constraints. Use a named Jev decision for a stable
 judgment contract. If criteria are dynamic, build them with `Jev` or
-`AsyncJev` after deterministic filtering.
+`AsyncJev` after deterministic filtering. Never treat a decision or proposal as authorization: caller code owns review rules, permissions, and handler side effects.
+
+## Evaluate named contracts
+
+For labeled named-decision tests, create UTF-8 JSONL data with one `id`, `state`, and `expected` value per line:
+
+```json
+{
+  "id": "ticket-1",
+  "state": "A customer was charged twice.",
+  "expected": "billing"
+}
+```
+
+Validate a dataset locally without credentials or a client:
+
+```python
+from pyjev.decisions import load_decision
+from pyjev.evaluation import load_dataset
+
+decision = load_decision("route")
+dataset = load_dataset("tests/route.jsonl", decision)
+```
+
+`pyjev decision test ROUTE --dataset tests/route.jsonl --provider typesafe --max-failed-cases 0 --json` executes the selected provider. Protect the dataset because its state is sent to that provider. Add measured accuracy or error-rate assertions only when the labeled sample justifies them. Exit code `4` means an evaluation quality assertion failed, not a transport failure.
+
+Use `decision diff BASELINE CANDIDATE` for a provider-free comparison of saved baselines. `decision check ROUTE --dataset ... --baseline ... --provider ...` performs a live evaluation and compares it with an approved baseline. Calibration and benchmarking also make provider requests; select every provider explicitly and protect their credentials. Evaluation reports omit state and raw payloads by default, but baselines retain case IDs, expected values, and predictions. Review artifacts before sharing them.
 
 ## Choosing a semantic recipe
 
@@ -85,16 +123,15 @@ Before recipe execution, inspect its `build_*` plan for exact request state, IDs
 
 ## Credential safety
 
-Do not place keys in `.pyjev.toml`, prompts, skill files, command arguments, or
-logs. Prefer `TYPESAFE_API_KEY` in automation and hidden `pyjev auth set` input
-for local setup. Use `pyjev auth test --json` to verify the active credential;
-it performs one request and returns safe metadata only.
+Do not place keys in `.pyjev.toml`, prompts, skill files, command arguments, or logs.
+Prefer `TYPESAFE_API_KEY` for TypeSafe and `LIQUID_API_KEY` for Liquid automation, with the corresponding explicit provider selection. Use hidden `pyjev auth set` input for local setup. Run `pyjev auth test --provider typesafe --json` or `pyjev auth test --provider liquid --model "$LIQUID_MODEL" --json` to verify; each makes a real request and reports safe metadata only.
 
 ## Failure handling
 
 - Exit `2`: fix usage or local validation before retrying.
 - Exit `1`: inspect safe runtime, credential, API, network, or I/O diagnostics.
 - Exit `3`: route the valid but below-policy result to review.
+- Exit `4`: an evaluation quality assertion failed; inspect the metrics or regression report rather than retrying as a transport error.
 
 These are pyjev-specific codes and must not be assumed to match another `jev`
 CLI. Never retry a low-confidence result as if it were a transport error.

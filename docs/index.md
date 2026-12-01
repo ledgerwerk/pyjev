@@ -1,9 +1,10 @@
 # pyjev
 
-**Reusable, inspectable Jev decision contracts for Python applications and automation.**
-`typesafe-sdk` is the execution layer for TypeSafe System One requests. `pyjev` is for decisions that become part of an application's operating contract: named declarations, offline inspection, reusable interpretation and policy, semantic recipes, and consistent Python/shell/CI behavior.
+**Decisions as Code for Python applications, shell, and CI.**
 
-If you only need a few inline Jev calls, start with `typesafe-sdk`. Use pyjev when the judgment itself needs to be named, reviewed, reused, tested, or safely automated.
+PyJev lets a team declare, inspect, test, and execute reusable decision contracts independently of a particular provider. `Jev` and `AsyncJev` keep their TypeSafe defaults; schema 1 remains compatible. Provider-neutral engines and verified TypeSafe and Liquid profiles provide explicit portability without automatic fallback.
+
+Use the official TypeSafe SDK directly for isolated calls or low-level TypeSafe transport controls. Use PyJev when the decision itself needs a stable contract, offline inspection, reusable interpretation, or caller-owned policy.
 
 ## Why pyjev?
 
@@ -14,8 +15,8 @@ If you only need a few inline Jev calls, start with `typesafe-sdk`. Use pyjev wh
   network access.
 - Preserve probabilities, confidence, usage, request IDs, and raw metadata.
 - Gate automation explicitly without consuming a low-confidence value by mistake.
-- Let the official SDK own transport, retries, API models, authentication, and
-  API error semantics.
+- Expose provider-specific capability sets and let the official TypeSafe SDK own
+  its transport, retries, authentication, and API error semantics.
 
 ## 60-second workflow
 
@@ -71,6 +72,9 @@ recipes
 python-api
 images
 cli
+evaluation
+recording
+providers
 named-decisions
 patterns
 confidence
@@ -93,6 +97,9 @@ changelog
 - [Structured question content](structured-content.md)
 - [Semantic recipes](recipes.md)
 - [CLI and exit codes](cli.md)
+- [Evaluation workflows](evaluation.md)
+- [Decision records, replay, and re-evaluation](recording.md)
+- [Provider profiles and capabilities](providers.md)
 - [Confidence policy](confidence.md)
 - [Authentication](authentication.md)
 - [Agent skill](agent-skill.md)

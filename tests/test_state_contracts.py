@@ -9,10 +9,11 @@ import pytest
 
 import pyjev
 from pyjev.compile import compile_decision
+from pyjev.decisions import DecisionConfigError
 from pyjev.engine import AsyncDecisionEngine, DecisionEngine
 from pyjev.providers import ProviderCapabilities, ProviderRequest, ProviderResponse
 from pyjev.results import NoulResult
-from pyjev.state import StateContractError, StateValidationError
+from pyjev.state import StateContractError, StateProjectionError, StateValidationError
 
 
 class StateSpyProvider:
@@ -102,6 +103,16 @@ def external_config(tmp_path: Path, schema: dict[str, Any]) -> Path:
     return config
 
 
+def projection_config(tmp_path: Path, include_paths: list[str]) -> Path:
+    config = tmp_path / ".pyjev.toml"
+    config.write_text(
+        f"[pyjev]\nschema=2\n[decision.route]\n"
+        f'type="noul"\nquestion="Is it valid?"\nstate_include={json.dumps(include_paths)}\n',
+        encoding="utf-8",
+    )
+    return config
+
+
 def test_invalid_state_is_rejected_before_sync_provider_call(tmp_path: Path) -> None:
     provider = StateSpyProvider()
     engine = DecisionEngine(provider=provider)
@@ -183,3 +194,62 @@ def test_convenience_decide_validates_before_jev_construction(tmp_path: Path, mo
     monkeypatch.setattr(pyjev, "Jev", UnexpectedJev)
     with pytest.raises(StateValidationError):
         pyjev.decide("route", state={"subject": 147}, config=inline_config(tmp_path))
+
+
+def test_sync_projection_sends_only_selected_state_and_compiles_it(tmp_path: Path) -> None:
+    state = {
+        "subject": "Refund",
+        "body": "Please refund invoice 42",
+        "customer": {"plan": "enterprise", "email": "private@example.com"},
+    }
+    config = projection_config(tmp_path, ["subject", "customer.plan"])
+    expected = {"subject": "Refund", "customer": {"plan": "enterprise"}}
+    assert compile_decision("route", state=state, config=config).state == expected
+
+    provider = StateSpyProvider()
+    engine = DecisionEngine(provider=provider)
+    engine.decide("route", state=state, config=config)
+    assert provider.requests[0].state == expected
+
+
+def test_async_projection_sends_only_selected_state(tmp_path: Path) -> None:
+    async def run() -> None:
+        state = {"subject": "Refund", "customer": {"plan": "enterprise", "email": "private@example.com"}}
+        config = projection_config(tmp_path, ["subject", "customer.plan"])
+        provider = AsyncStateSpyProvider()
+        engine = AsyncDecisionEngine(provider=provider)
+
+        await engine.decide("route", state=state, config=config)
+        assert provider.requests[0].state == {"subject": "Refund", "customer": {"plan": "enterprise"}}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("include_paths", "state"),
+    [
+        (["customer.plan"], {"subject": "Refund"}),
+        (["customer", "customer.plan"], {"customer": {"plan": "enterprise", "email": "private@example.com"}}),
+        (["items[1].name"], {"items": [{"name": "first"}, {"name": "second"}]}),
+    ],
+)
+def test_projection_errors_never_fall_back_to_full_state(
+    tmp_path: Path,
+    include_paths: list[str],
+    state: dict[str, Any],
+) -> None:
+    provider = StateSpyProvider()
+    engine = DecisionEngine(provider=provider)
+    with pytest.raises(StateProjectionError):
+        engine.decide("route", state=state, config=projection_config(tmp_path, include_paths))
+    assert provider.requests == []
+
+
+def test_invalid_include_path_syntax_fails_before_projection(tmp_path: Path) -> None:
+    provider = StateSpyProvider()
+    engine = DecisionEngine(provider=provider)
+    config = projection_config(tmp_path, ["customer..plan"])
+
+    with pytest.raises(DecisionConfigError, match="invalid state include path"):
+        engine.decide("route", state={"customer": {"plan": "enterprise"}}, config=config)
+    assert provider.requests == []

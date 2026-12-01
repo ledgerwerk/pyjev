@@ -23,7 +23,7 @@ from .decisions import (
 from .identity import binding_hash as make_binding_hash
 from .identity import contract_hash as make_contract_hash
 from .questions import BoxQuestion, ChoiceQuestion, NoulQuestion, PortableQuestion, ScoreQuestion
-from .state import load_state_schema, validate_state
+from .state import load_state_schema, project_state, validate_state
 
 
 def validate_choice_criteria(
@@ -231,6 +231,7 @@ def compile_decision(
     state_schema = load_state_schema(state_contract, loaded.path, name)
     validate_state(state, state_schema, loaded.path, name)
     state_include = state_contract.state_include if state_contract is not None else None
+    state = project_state(state, state_include, loaded.path, name)
     return CompiledDecision(
         name=name,
         kind=type(decision).__name__.removesuffix("Decision").lower(),

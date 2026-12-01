@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from pyjev import BundleResult, ChoiceResult, Jev, NoulResult, ScoreResult
+from pyjev import BundleResult, ChoiceResult, DecisionEngine, NoulResult, ScoreResult
 
 CONFIG = Path(__file__).with_name(".pyjev.toml")
 DECISION = "support-triage"
@@ -23,13 +24,10 @@ TRIAGE_WEIGHTS = {
     "frustration": 0.25,
 }
 STATE = {
-    "customer": "Mira",
     "message": (
         "Every checkout attempt returns a 500 error after the latest release. "
         "The customer included a reproducible sequence and asks for a credit."
     ),
-    "account": "acme-example",
-    "recent_changes": ["checkout validation", "payment provider timeout"],
 }
 
 
@@ -134,15 +132,23 @@ def run_triage(
     return TriageReport(result, route_support(result), attention_score)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--provider", choices=("typesafe", "liquid"), default="typesafe")
+    parser.add_argument("--model", help="Model ID, required for Liquid.")
+    args = parser.parse_args(argv)
+    if args.provider == "liquid" and not args.model:
+        parser.error("--model is required when --provider liquid is selected.")
+
     print("=== Support Triage: Four Decision Patterns ===")
-    print("One Jev request asks all triage questions in parallel.")
-    print("Python then applies confidence gates and deterministic routing policy.\n")
-    print("State sent to Jev:")
+    print("One request asks all triage questions in parallel.")
+    print("Python applies confidence gates and deterministic routing policy.\n")
+    print("Minimal state sent to the selected provider:")
     print(json.dumps(STATE, indent=2))
 
-    with Jev() as jev:
-        report = run_triage(jev, state=STATE)
+    with DecisionEngine(provider=args.provider, model=args.model) as engine:
+        report = run_triage(engine, state=STATE, model=args.model)
 
     intent, complexity, severity, repro, refund, frustration = _answers(report.result)
     print("\nStructured results:")
@@ -157,6 +163,7 @@ def main() -> None:
     print(f"reason: {report.outcome.reason}")
     print(f"priority flag: {'yes' if report.outcome.priority else 'no'}")
     print("requests: 1")
+    print(f"provider: {args.provider}")
     print(f"model: {report.result.model}")
     if report.result.request_id:
         print(f"request_id: {report.result.request_id}")

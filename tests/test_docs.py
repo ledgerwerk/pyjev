@@ -8,6 +8,10 @@ ROOT = Path(__file__).parents[1]
 def test_documentation_tree_and_build_script_are_present() -> None:
     expected = {
         "index.md",
+        "structured-content.md",
+        "providers.md",
+        "evaluation.md",
+        "recording.md",
         "why-pyjev.md",
         "getting-started.md",
         "concepts.md",
@@ -31,6 +35,45 @@ def test_documentation_tree_and_build_script_are_present() -> None:
     assert "Path(__file__).resolve().parents[1]" in script
     assert '"-m",\n        "sphinx"' in script
     assert '"-W"' in script
+
+
+def test_v020_pages_are_in_navigation_and_cross_linked() -> None:
+    index = (ROOT / "docs" / "index.md").read_text(encoding="utf-8")
+    providers = (ROOT / "docs" / "providers.md").read_text(encoding="utf-8")
+    evaluation = (ROOT / "docs" / "evaluation.md").read_text(encoding="utf-8")
+    recording = (ROOT / "docs" / "recording.md").read_text(encoding="utf-8")
+    toctree = index.split("```{toctree}", 1)[1].split("```", 1)[0]
+
+    for page in ("providers", "evaluation", "recording"):
+        assert page in toctree.split()
+        assert f"]({page}.md)" in index
+    assert "[Authentication](authentication.md)" in providers
+    assert "[CLI and exit codes](cli.md)" in providers
+    assert "[CLI and exit codes](cli.md)" in evaluation.replace("\n", " ")
+    assert "[provider capabilities](providers.md)" in evaluation
+    assert "[Evaluation workflows](evaluation.md)" in recording
+    assert "[Authentication](authentication.md)" in recording
+
+
+def test_v020_migration_guidance_and_examples_cover_compatibility_and_policy() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    providers = (ROOT / "docs" / "providers.md").read_text(encoding="utf-8")
+    examples = (ROOT / "docs" / "examples.md").read_text(encoding="utf-8")
+    examples_readme = (ROOT / "examples" / "README.md").read_text(encoding="utf-8")
+
+    assert "schema 1 projects continue to resolve to TypeSafe" in readme
+    assert "preserving documented v0.1 defaults" in readme
+    assert "Schema 1 remains TypeSafe-default" in providers
+    assert "Schema 2 may select a project default provider" in providers
+    assert "No provider is selected implicitly based on credentials" in providers
+    assert "does not silently switch providers" in readme
+    assert "support_triage.py" in examples
+    assert "Low-confidence intent or severity leads to human review" in examples
+    assert "the example does not call a handler" in examples
+    assert "grounded_extraction.py" in examples
+    assert "four-candidate limit fails locally instead of truncating" in examples
+    assert "Only `--send` makes a provider request" in examples
+    assert "grounded_extraction.py --show-candidates" in examples_readme
 
 
 def test_documentation_emphasizes_decision_contracts_and_boundaries() -> None:

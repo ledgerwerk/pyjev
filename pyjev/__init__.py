@@ -27,6 +27,15 @@ from .decisions import (
 from .engine import AsyncDecisionEngine, DecisionEngine, _load_validated_named_decision
 from .output import OutputPathError, format_json, format_jsonl, format_markdown, pluck, validate_pluck_path
 from .pipeline import Accepted, GateEvidence, Rejected
+from .policy import (
+    ConfidencePolicy,
+    Policy,
+    ProbabilityPolicy,
+    apply_policy,
+    load_policy,
+    policy_hash,
+    policy_to_dict,
+)
 from .providers import (
     ProviderCapabilities,
     ProviderCapabilityError,
@@ -41,6 +50,18 @@ from .providers import (
     validate_provider_request,
 )
 from .questions import BoxQuestion, ChoiceQuestion, NoulQuestion, ScoreQuestion
+from .recording import (
+    DecisionRecord,
+    RecordError,
+    RecordPrivacy,
+    ReplayResult,
+    iter_records,
+    load_records,
+    reevaluate_record,
+    replay_record,
+    replay_records,
+    write_records,
+)
 from .results import BoxCoordinates, BoxResult, BundleResult, ChoiceResult, NoulResult, ScoreResult
 
 try:
@@ -104,6 +125,13 @@ __all__ = [
     "GateEvidence",
     "Image",
     "Rejected",
+    "ConfidencePolicy",
+    "Policy",
+    "ProbabilityPolicy",
+    "apply_policy",
+    "load_policy",
+    "policy_hash",
+    "policy_to_dict",
     "OutputPathError",
     "ProviderCapabilities",
     "ProviderCapabilityError",
@@ -127,6 +155,10 @@ __all__ = [
     "BundleDecision",
     "ChoiceDecision",
     "Decision",
+    "DecisionRecord",
+    "RecordError",
+    "RecordPrivacy",
+    "ReplayResult",
     "CompiledDecision",
     "AsyncJev",
     "ChoiceResult",
@@ -138,4 +170,10 @@ __all__ = [
     "compile_decision",
     "__version__",
     "decide",
+    "iter_records",
+    "load_records",
+    "reevaluate_record",
+    "replay_record",
+    "replay_records",
+    "write_records",
 ]

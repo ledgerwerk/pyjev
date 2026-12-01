@@ -6,10 +6,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from ..client import AsyncJev, Jev
 from ..decisions import BundleDecision, ChoiceDecision, decision_to_dict
 from ..results import BundleResult, ChoiceResult
-from ._common import probability, validate_id, validate_model
+from ._common import AsyncEvaluator, SyncEvaluator, probability, validate_id, validate_model
 
 NO_HANDLER = "__none__"
 UNSPECIFIED = "__unspecified__"
@@ -188,27 +187,33 @@ def interpret_route(plan: RoutePlan, result: BundleResult) -> RouteResult:
     return RouteResult("proposed", handler, values, complete, handler_answer, argument_results, result)
 
 
-def execute_route(jev: Jev, plan: RoutePlan) -> RouteResult:
+def execute_route(jev: SyncEvaluator, plan: RoutePlan) -> RouteResult:
     result = jev.evaluate(plan.decision, state=plan.state)
     if not isinstance(result, BundleResult):
-        raise TypeError("Jev.evaluate returned a non-bundle result for route")
+        raise TypeError("sync evaluator returned a non-bundle result for route")
     return interpret_route(plan, result)
 
 
-async def aexecute_route(jev: AsyncJev, plan: RoutePlan) -> RouteResult:
+async def aexecute_route(jev: AsyncEvaluator, plan: RoutePlan) -> RouteResult:
     result = await jev.evaluate(plan.decision, state=plan.state)
     if not isinstance(result, BundleResult):
-        raise TypeError("AsyncJev.evaluate returned a non-bundle result for route")
+        raise TypeError("async evaluator returned a non-bundle result for route")
     return interpret_route(plan, result)
 
 
-def route(jev: Jev, request: str, handlers: Sequence[RouteHandler], *, model: str | None = None) -> RouteResult:
+def route(
+    jev: SyncEvaluator,
+    request: str,
+    handlers: Sequence[RouteHandler],
+    *,
+    model: str | None = None,
+) -> RouteResult:
     """Build and execute a route proposal using the supplied sync client."""
     return execute_route(jev, build_route(request, handlers, model=model))
 
 
 async def aroute(
-    jev: AsyncJev,
+    jev: AsyncEvaluator,
     request: str,
     handlers: Sequence[RouteHandler],
     *,

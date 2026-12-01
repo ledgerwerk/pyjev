@@ -1,0 +1,129 @@
+schema_version: 1
+object_type: commit_audit_sheet
+versioning:
+  schema_version: 1
+  revision: 3
+release_version: v0.2.0
+git_base_ref: v0.1.4
+git_base_sha: 3ab5757a3d8e4c54de3975c2f88cf36ede3b6d56
+git_head_ref: HEAD
+git_head_sha: e78752f3eefe78b3fc1046737bedadc218dd154c
+git_range: 3ab5757a3d8e4c54de3975c2f88cf36ede3b6d56..e78752f3eefe78b3fc1046737bedadc218dd154c
+commit_count: 2
+rows:
+  - sha: a5d075aa69486fe395715a2656de1bd850c2592c
+    source_ref: git:a5d075aa69486fe395715a2656de1bd850c2592c
+    short_sha: a5d075a
+    changed_paths:
+      - pyjev/__init__.py
+      - pyjev/client.py
+      - pyjev/compile.py
+      - pyjev/content.py
+      - pyjev/credentials.py
+      - pyjev/decisions.py
+      - pyjev/engine.py
+      - pyjev/providers/__init__.py
+      - pyjev/providers/base.py
+      - pyjev/providers/capabilities.py
+      - pyjev/providers/profiles.py
+      - pyjev/providers/registry.py
+      - pyjev/providers/system_one.py
+      - pyjev/providers/typesafe.py
+      - pyjev/questions.py
+      - tests/test_async_engine.py
+      - tests/test_client.py
+      - tests/test_compile.py
+      - tests/test_content.py
+      - tests/test_credentials.py
+      - tests/test_decisions.py
+      - tests/test_engine.py
+      - tests/test_images.py
+      - tests/test_provider_capabilities.py
+      - tests/test_provider_liquid_profile.py
+      - tests/test_provider_registry.py
+      - tests/test_questions.py
+      - tests/test_schema2_config.py
+      - tests/test_v020_compatibility.py
+    stats:
+      files_changed: 29
+      insertions: 3828
+      deletions: 553
+    inspected: true
+    inspected_paths:
+      - pyjev/__init__.py
+      - pyjev/client.py
+      - pyjev/compile.py
+      - pyjev/content.py
+      - pyjev/credentials.py
+      - pyjev/decisions.py
+      - pyjev/engine.py
+      - pyjev/providers/__init__.py
+      - pyjev/providers/base.py
+      - pyjev/providers/capabilities.py
+      - pyjev/providers/profiles.py
+      - pyjev/providers/registry.py
+      - pyjev/providers/system_one.py
+      - pyjev/providers/typesafe.py
+      - pyjev/questions.py
+      - tests/test_async_engine.py
+      - tests/test_client.py
+      - tests/test_compile.py
+      - tests/test_content.py
+      - tests/test_credentials.py
+      - tests/test_decisions.py
+      - tests/test_engine.py
+      - tests/test_images.py
+      - tests/test_provider_capabilities.py
+      - tests/test_provider_liquid_profile.py
+      - tests/test_provider_registry.py
+      - tests/test_questions.py
+      - tests/test_schema2_config.py
+      - tests/test_v020_compatibility.py
+    observed_behavior:
+      Introduced provider-neutral sync and async execution, verified
+      adapter capabilities, TypeSafe and Liquid profiles, and schema 2 provider bindings
+      while retaining TypeSafe defaults.
+    public_impact: public
+    decision: accepted
+    stale: false
+    evidence_subject: "feat: add support for more services"
+    target_entry_id: entry-0001
+    notes: ""
+  - sha: e78752f3eefe78b3fc1046737bedadc218dd154c
+    source_ref: git:e78752f3eefe78b3fc1046737bedadc218dd154c
+    short_sha: e78752f
+    changed_paths:
+      - pyjev/__init__.py
+      - pyjev/compile.py
+      - pyjev/decisions.py
+      - pyjev/engine.py
+      - pyjev/identity.py
+      - pyjev/state.py
+      - tests/test_compile.py
+      - tests/test_identity.py
+      - tests/test_state_contracts.py
+    stats:
+      files_changed: 9
+      insertions: 672
+      deletions: 26
+    inspected: true
+    inspected_paths:
+      - pyjev/__init__.py
+      - pyjev/compile.py
+      - pyjev/decisions.py
+      - pyjev/engine.py
+      - pyjev/identity.py
+      - pyjev/state.py
+      - tests/test_compile.py
+      - tests/test_identity.py
+      - tests/test_state_contracts.py
+    observed_behavior:
+      Added canonical hashes for contracts, bindings, policies, and
+      datasets; schema-validated state and deterministic projection are checked before
+      provider execution.
+    public_impact: public
+    decision: accepted
+    stale: false
+    evidence_subject: "feat: better identity"
+    target_entry_id: entry-0002
+    notes: ""

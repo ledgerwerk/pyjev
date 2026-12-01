@@ -6,10 +6,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from ..client import AsyncJev, Jev
 from ..decisions import BundleDecision, ChoiceDecision, NoulDecision, decision_to_dict
 from ..results import BundleResult, ChoiceResult, NoulResult
-from ._common import probability, threshold, validate_id, validate_model
+from ._common import AsyncEvaluator, SyncEvaluator, probability, threshold, validate_id, validate_model
 
 OTHER_LABEL = "__other__"
 MAX_LABELS = 254
@@ -234,22 +233,22 @@ def interpret_classify(plan: ClassifyPlan, result: ChoiceResult | BundleResult) 
     return ClassifyResult("multi", tuple(labels), None, False, "review" if has_unclear else "classified", result)
 
 
-def execute_classify(jev: Jev, plan: ClassifyPlan) -> ClassifyResult:
+def execute_classify(jev: SyncEvaluator, plan: ClassifyPlan) -> ClassifyResult:
     result = jev.evaluate(plan.decision, state=plan.state)
     if not isinstance(result, (ChoiceResult, BundleResult)):
-        raise TypeError("Jev.evaluate returned an unexpected result for classify")
+        raise TypeError("sync evaluator returned an unexpected result for classify")
     return interpret_classify(plan, result)
 
 
-async def aexecute_classify(jev: AsyncJev, plan: ClassifyPlan) -> ClassifyResult:
+async def aexecute_classify(jev: AsyncEvaluator, plan: ClassifyPlan) -> ClassifyResult:
     result = await jev.evaluate(plan.decision, state=plan.state)
     if not isinstance(result, (ChoiceResult, BundleResult)):
-        raise TypeError("AsyncJev.evaluate returned an unexpected result for classify")
+        raise TypeError("async evaluator returned an unexpected result for classify")
     return interpret_classify(plan, result)
 
 
 def classify(
-    jev: Jev,
+    jev: SyncEvaluator,
     task: str,
     labels: Sequence[Label | str | tuple[str, str]],
     *,
@@ -275,7 +274,7 @@ def classify(
 
 
 async def aclassify(
-    jev: AsyncJev,
+    jev: AsyncEvaluator,
     task: str,
     labels: Sequence[Label | str | tuple[str, str]],
     *,

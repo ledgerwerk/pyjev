@@ -6,6 +6,7 @@ from typing import Any
 from examples.support_triage import (
     CONFIG,
     DECISION,
+    STATE,
     composite_score,
     run_triage,
 )
@@ -161,3 +162,13 @@ def test_changing_weights_does_not_change_jev_request() -> None:
 
     assert first_fake.calls[0][:3] == second_fake.calls[0][:3]
     assert first.attention_score != second.attention_score
+
+
+def test_example_sends_only_minimized_state_and_applies_routing_in_python() -> None:
+    assert set(STATE) == {"message"}
+    fake = FakeJev(bundle(intent="billing", refund=0.71))
+
+    report = run_triage(fake, state=STATE)
+
+    assert fake.calls[0][1] == {"message": STATE["message"]}
+    assert report.outcome.route == "billing_refund_review"

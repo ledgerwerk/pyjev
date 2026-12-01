@@ -9,9 +9,9 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from ..client import AsyncJev, Jev
 from ..decisions import BundleDecision, ChoiceDecision, decision_to_dict
 from ..results import BundleResult, ChoiceResult
+from ._common import AsyncEvaluator, SyncEvaluator
 
 Normalizer = Callable[[str], Any]
 CandidateExtractor = Callable[[str], Iterable[str]]
@@ -128,7 +128,7 @@ def regex_field(
 ) -> Field:
     """Create a field whose candidates are regex matches in source order.
 
-    The regex finds literal candidates; Jev may select only one of those values or
+    The regex finds literal candidates; the evaluator may select only one of those values or
     ``none``. ``group`` may be a numbered or named capture. Candidate matches are
     deduplicated later while preserving their first source occurrence.
     """
@@ -280,28 +280,28 @@ def interpret_extract(plan: ExtractPlan, decision: BundleResult) -> ExtractResul
     return ExtractResult(outcomes, decision)
 
 
-def execute_extract(jev: Jev, plan: ExtractPlan) -> ExtractResult:
+def execute_extract(jev: SyncEvaluator, plan: ExtractPlan) -> ExtractResult:
     """Execute an extraction plan or return locally discovered empty fields without I/O."""
     if plan.decision is None:
         return _empty_result(plan)
     result = jev.evaluate(plan.decision, state=plan.state)
     if not isinstance(result, BundleResult):
-        raise TypeError("Jev.evaluate returned a non-bundle result for an extraction plan")
+        raise TypeError("sync evaluator returned a non-bundle result for an extraction plan")
     return interpret_extract(plan, result)
 
 
-async def aexecute_extract(jev: AsyncJev, plan: ExtractPlan) -> ExtractResult:
+async def aexecute_extract(jev: AsyncEvaluator, plan: ExtractPlan) -> ExtractResult:
     """Native async counterpart to :func:`execute_extract`."""
     if plan.decision is None:
         return _empty_result(plan)
     result = await jev.evaluate(plan.decision, state=plan.state)
     if not isinstance(result, BundleResult):
-        raise TypeError("AsyncJev.evaluate returned a non-bundle result for an extraction plan")
+        raise TypeError("async evaluator returned a non-bundle result for an extraction plan")
     return interpret_extract(plan, result)
 
 
 def extract(
-    jev: Jev,
+    jev: SyncEvaluator,
     document: str,
     fields: Sequence[Field],
     *,
@@ -314,7 +314,7 @@ def extract(
 
 
 async def aextract(
-    jev: AsyncJev,
+    jev: AsyncEvaluator,
     document: str,
     fields: Sequence[Field],
     *,

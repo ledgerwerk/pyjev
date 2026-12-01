@@ -1,0 +1,59 @@
+rows:
+  - sha: a5d075aa69486fe395715a2656de1bd850c2592c
+    inspected: true
+    inspected_paths:
+      - pyjev/__init__.py
+      - pyjev/client.py
+      - pyjev/compile.py
+      - pyjev/content.py
+      - pyjev/credentials.py
+      - pyjev/decisions.py
+      - pyjev/engine.py
+      - pyjev/providers/__init__.py
+      - pyjev/providers/base.py
+      - pyjev/providers/capabilities.py
+      - pyjev/providers/profiles.py
+      - pyjev/providers/registry.py
+      - pyjev/providers/system_one.py
+      - pyjev/providers/typesafe.py
+      - pyjev/questions.py
+      - tests/test_async_engine.py
+      - tests/test_client.py
+      - tests/test_compile.py
+      - tests/test_content.py
+      - tests/test_credentials.py
+      - tests/test_decisions.py
+      - tests/test_engine.py
+      - tests/test_images.py
+      - tests/test_provider_capabilities.py
+      - tests/test_provider_liquid_profile.py
+      - tests/test_provider_registry.py
+      - tests/test_questions.py
+      - tests/test_schema2_config.py
+      - tests/test_v020_compatibility.py
+    observed_behavior: "Introduced provider-neutral sync and async execution, verified adapter capabilities, TypeSafe and Liquid profiles, and schema 2 provider bindings while retaining TypeSafe defaults."
+    public_impact: public
+    decision: accepted
+    target_entry_key: null
+    target_entry_id: null
+    notes: ""
+    stale: false
+  - sha: e78752f3eefe78b3fc1046737bedadc218dd154c
+    inspected: true
+    inspected_paths:
+      - pyjev/__init__.py
+      - pyjev/compile.py
+      - pyjev/decisions.py
+      - pyjev/engine.py
+      - pyjev/identity.py
+      - pyjev/state.py
+      - tests/test_compile.py
+      - tests/test_identity.py
+      - tests/test_state_contracts.py
+    observed_behavior: "Added canonical hashes for contracts, bindings, policies, and datasets; schema-validated state and deterministic projection are checked before provider execution."
+    public_impact: public
+    decision: accepted
+    target_entry_key: null
+    target_entry_id: null
+    notes: ""
+    stale: false
