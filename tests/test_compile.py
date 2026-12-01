@@ -194,3 +194,75 @@ def test_compile_module_does_not_import_provider_sdk() -> None:
     imports.extend(alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names)
 
     assert not any(name == "typesafe_sdk" or name.startswith("providers") for name in imports)
+
+
+def schema2_config_file(tmp_path: Path, provider: str = "liquid") -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    path = tmp_path / ".pyjev.toml"
+    path.write_text(
+        f"""[pyjev]
+schema = 2
+default_provider = "liquid"
+
+[provider.liquid]
+type = "system-one"
+base_url = "https://api.liquid.ai/decisions"
+api_key_env = "LIQUID_API_KEY"
+model = "liquid-default"
+
+[provider.staging]
+type = "system-one"
+base_url = "https://decision.example.com"
+api_key_env = "STAGING_API_KEY"
+model = "staging-default"
+
+[decision.route]
+type = "choice"
+question = "Route this ticket"
+provider = "{provider}"
+model = "configured-model"
+
+[decision.route.options]
+billing = "Payments"
+engineering = "Technical"
+""",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_compile_schema2_exposes_stable_secret_free_identities(tmp_path: Path, monkeypatch) -> None:
+    path = schema2_config_file(tmp_path)
+    monkeypatch.setenv("LIQUID_API_KEY", "not-for-output")
+
+    first = compile_decision("route", state={"subject": "refund"}, config=path)
+    repeated = compile_decision("route", state={"subject": "refund"}, config=path)
+    changed_provider = compile_decision(
+        "route",
+        state={"subject": "refund"},
+        config=schema2_config_file(tmp_path / "staging", "staging"),
+    )
+    changed_model = compile_decision("route", state={"subject": "refund"}, config=path, model="override-model")
+
+    payload = first.to_dict()
+    assert payload == repeated.to_dict()
+    assert payload["schema"] == 2
+    assert len(payload["decision"]["contract_hash"]) == 64
+    assert len(payload["decision"]["binding_hash"]) == 64
+    assert first.contract_hash == changed_provider.contract_hash == changed_model.contract_hash
+    assert first.binding_hash != changed_provider.binding_hash
+    assert first.binding_hash != changed_model.binding_hash
+    assert first.fingerprint == changed_provider.fingerprint == changed_model.fingerprint
+    assert "not-for-output" not in json.dumps(payload)
+    assert "LIQUID_API_KEY" not in json.dumps(payload)
+
+
+def test_compile_schema1_keeps_the_historical_fingerprint_and_emits_identities(tmp_path: Path) -> None:
+    path = config_file(tmp_path)
+    compiled = compile_decision("route", state="state", config=path)
+    payload = compiled.to_dict()
+
+    assert payload["schema"] == 1
+    assert payload["decision"]["fingerprint"] == compiled.fingerprint
+    assert len(payload["decision"]["contract_hash"]) == 64
+    assert len(payload["decision"]["binding_hash"]) == 64

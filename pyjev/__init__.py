@@ -14,8 +14,17 @@ from .batch import BatchError, BatchRecord, BatchResult, BatchSummary, amap
 from .client import AsyncJev, Jev
 from .compile import CompiledDecision, compile_decision
 from .content import Entry, JSONContent, JSONScalar, JSONValue
-from .decisions import BoxDecision, BundleDecision, ChoiceDecision, Decision, NoulDecision, ScoreDecision
-from .engine import AsyncDecisionEngine, DecisionEngine
+from .decisions import (
+    BoxDecision,
+    BundleDecision,
+    ChoiceDecision,
+    Decision,
+    DecisionConfigNotFound,
+    NoulDecision,
+    ScoreDecision,
+    find_config,
+)
+from .engine import AsyncDecisionEngine, DecisionEngine, _load_validated_named_decision
 from .output import OutputPathError, format_json, format_jsonl, format_markdown, pluck, validate_pluck_path
 from .pipeline import Accepted, GateEvidence, Rejected
 from .providers import (
@@ -43,6 +52,19 @@ except ImportError:  # source checkout without generated setuptools-scm output
         __version__ = "0.0.0"
 
 
+def _prevalidate_if_config_found(name: str, state: Any, config: str | Path | None) -> None:
+    if config is None:
+        try:
+            config_path = find_config()
+        except DecisionConfigNotFound:
+            return
+    else:
+        config_path = Path(config).expanduser()
+        if not config_path.is_file():
+            return
+    _load_validated_named_decision(name, state, config_path)
+
+
 def decide(
     name: str,
     state: Any,
@@ -54,6 +76,7 @@ def decide(
     assets: Mapping[str, Asset] | None = None,
 ) -> NoulResult | ChoiceResult | ScoreResult | BoxResult | BundleResult:
     """Evaluate a named decision using a short-lived convenience client."""
+    _prevalidate_if_config_found(name, state, config)
     with Jev(api_key=api_key, model=model, images=images) as jev:
         return jev.decide(name, state=state, config=config, model=model, assets=assets)
 

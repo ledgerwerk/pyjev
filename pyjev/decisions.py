@@ -86,7 +86,7 @@ Decision: TypeAlias = PrimitiveDecision | BundleDecision
 
 @dataclass(frozen=True, slots=True)
 class StateContract:
-    state_schema: Path | dict[str, Any] | None = None
+    state_schema: Path | dict[str, Any] | bool | None = None
     state_include: tuple[str, ...] | None = None
 
 
@@ -451,7 +451,7 @@ def _parse_policy(name: str, raw: Any, path: Path) -> NamedPolicy:
 
 def _state_contract(table: dict[str, Any], path: Path, name: str) -> StateContract | None:
     raw_schema = table.get("state_schema")
-    state_schema: Path | dict[str, Any] | None = None
+    state_schema: Path | dict[str, Any] | bool | None = None
     if isinstance(raw_schema, str):
         if not raw_schema.strip():
             raise _error(path, name, "state_schema", "must be a nonempty path or inline schema table")
@@ -459,6 +459,8 @@ def _state_contract(table: dict[str, Any], path: Path, name: str) -> StateContra
         if not schema_path.is_absolute():
             schema_path = path.parent / schema_path
         state_schema = schema_path.resolve()
+    elif isinstance(raw_schema, bool):
+        state_schema = raw_schema
     elif isinstance(raw_schema, dict):
         if not _is_json_content(raw_schema):
             raise _error(path, name, "state_schema", "must be a JSON-compatible inline schema table")

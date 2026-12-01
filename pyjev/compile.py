@@ -13,13 +13,17 @@ from .decisions import (
     BundleDecision,
     ChoiceDecision,
     Decision,
+    DecisionConfigError,
     NoulDecision,
     ScoreDecision,
     _is_json_content,
     decision_spec_fingerprint,
-    load_decision,
+    load_config,
 )
+from .identity import binding_hash as make_binding_hash
+from .identity import contract_hash as make_contract_hash
 from .questions import BoxQuestion, ChoiceQuestion, NoulQuestion, PortableQuestion, ScoreQuestion
+from .state import load_state_schema, validate_state
 
 
 def validate_choice_criteria(
@@ -70,17 +74,24 @@ class CompiledDecision:
     config_path: Path
     schema: int
     fingerprint: str
+    contract_hash: str | None = None
+    binding_hash: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return the stable, deterministic JSON-compatible preview contract."""
+        decision = {
+            "name": self.name,
+            "type": self.kind,
+            "config": _config_identifier(self.config_path),
+            "fingerprint": self.fingerprint,
+        }
+        if self.contract_hash is not None:
+            decision["contract_hash"] = self.contract_hash
+        if self.binding_hash is not None:
+            decision["binding_hash"] = self.binding_hash
         return {
             "schema": self.schema,
-            "decision": {
-                "name": self.name,
-                "type": self.kind,
-                "config": _config_identifier(self.config_path),
-                "fingerprint": self.fingerprint,
-            },
+            "decision": decision,
             "request": {
                 "state": self.state,
                 "questions": {name: question.to_dict() for name, question in self.questions.items()},
@@ -178,7 +189,7 @@ def compile_decision(
     config: str | Path | None = None,
     model: str | None = None,
 ) -> CompiledDecision:
-    """Compile a named primitive decision without constructing a client or calling the API.
+    """Compile a named decision without constructing a client or calling an API.
 
     Parameters
     ----------
@@ -196,22 +207,43 @@ def compile_decision(
     CompiledDecision
         Immutable normalized request preview.
     """
-    decision = load_decision(name, config)
-    effective_model = model if model is not None else decision.model
-    kind = type(decision).__name__.removesuffix("Decision").lower()
-    # load_decision validates the complete file; compile deliberately never creates Jev.
-    path = Path(config).expanduser().resolve() if config is not None else None
-    if path is None:
-        from .decisions import find_config
+    if not isinstance(name, str) or not name.strip():
+        raise DecisionConfigError("Decision name must be a nonempty string.")
+    loaded = load_config(config)
+    try:
+        decision = loaded.decisions[name]
+    except KeyError as exc:
+        raise DecisionConfigError(f"{loaded.path}: decision {name!r}: not found") from exc
 
-        path = find_config()
+    provider_profile = None
+    provider_identity: Any = "typesafe"
+    if loaded.schema == 2:
+        binding = loaded.execution_bindings[name]
+        provider_name = binding.provider or loaded.default_provider
+        provider_profile = loaded.providers[provider_name]
+        provider_identity = provider_profile
+    default_model = provider_profile.default_model if provider_profile is not None else None
+    effective_model = model if model is not None else decision.model
+    if effective_model is None:
+        effective_model = default_model
+
+    state_contract = loaded.state_contracts.get(name)
+    state_schema = load_state_schema(state_contract, loaded.path, name)
+    validate_state(state, state_schema, loaded.path, name)
+    state_include = state_contract.state_include if state_contract is not None else None
     return CompiledDecision(
         name=name,
-        kind=kind,
+        kind=type(decision).__name__.removesuffix("Decision").lower(),
         state=state,
         questions=_compile_questions(decision),
         model=effective_model,
-        config_path=path,
-        schema=1,
-        fingerprint=decision_spec_fingerprint(decision),
+        config_path=loaded.path,
+        schema=loaded.schema,
+        fingerprint=decision_spec_fingerprint(decision, schema=loaded.schema),
+        contract_hash=make_contract_hash(
+            decision,
+            state_schema=state_schema,
+            state_include=state_include,
+        ),
+        binding_hash=make_binding_hash(provider_identity, effective_model),
     )
