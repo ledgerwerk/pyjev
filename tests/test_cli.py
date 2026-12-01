@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import click
 from typer.testing import CliRunner
 
 import pyjev.cli as cli
@@ -12,6 +13,10 @@ from pyjev.evaluation import EvaluationCaseResult, EvaluationReport, save_baseli
 from pyjev.results import ChoiceResult
 
 runner = CliRunner()
+
+
+def _flatten_cli_output(output: str) -> str:
+    return " ".join(click.unstyle(output).replace("│", " ").split())
 
 
 def test_version():
@@ -1108,7 +1113,7 @@ def test_decision_check_rejects_stale_baseline_before_evaluation(tmp_path: Path,
     )
 
     assert result.exit_code == 2
-    assert "different evaluation dataset" in " ".join(result.output.replace("│", " ").split())
+    assert "different evaluation dataset" in _flatten_cli_output(result.output)
     assert captured == {}
 
 
@@ -1252,7 +1257,7 @@ def test_decision_calibrate_refuses_to_overwrite_config(tmp_path: Path, monkeypa
     )
 
     assert result.exit_code == 2
-    assert "must not overwrite the config or dataset" in " ".join(result.output.replace("│", " ").split())
+    assert "must not overwrite the config or dataset" in _flatten_cli_output(result.output)
     assert captured == {}
     assert config.read_bytes() == original_config
 
