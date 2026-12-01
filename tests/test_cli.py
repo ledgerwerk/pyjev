@@ -1104,6 +1104,7 @@ def test_decision_check_rejects_stale_baseline_before_evaluation(tmp_path: Path,
     result = runner.invoke(
         app,
         ["decision", "check", "route", "--dataset", str(dataset), "--baseline", str(baseline), "--config", str(config)],
+        color=False,
     )
 
     assert result.exit_code == 2
