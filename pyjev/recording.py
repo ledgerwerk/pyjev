@@ -58,6 +58,7 @@ class RecordPrivacy:
         if not isinstance(self.include_state, bool) or not isinstance(self.include_raw, bool):
             raise TypeError("record privacy opt-ins must be Boolean")
 
+_DEFAULT_RECORD_PRIVACY = RecordPrivacy()
 
 def _credential_key(key: str) -> bool:
     normalized = re.sub(r"[^a-z0-9]", "", key.lower())
@@ -316,7 +317,7 @@ class DecisionRecord:
             _raw_response=raw_response,
         )
 
-    def to_dict(self, *, privacy: RecordPrivacy = RecordPrivacy()) -> dict[str, Any]:
+    def to_dict(self, *, privacy: RecordPrivacy = _DEFAULT_RECORD_PRIVACY) -> dict[str, Any]:
         """Return the canonical record with explicit state/raw opt-ins and credential removal."""
         if not isinstance(privacy, RecordPrivacy):
             raise TypeError("privacy must be a RecordPrivacy value")
@@ -342,7 +343,7 @@ class DecisionRecord:
             record["raw_response"] = self._raw_response
         return _sanitize(record)
 
-    def to_json(self, *, privacy: RecordPrivacy = RecordPrivacy()) -> str:
+    def to_json(self, *, privacy: RecordPrivacy = _DEFAULT_RECORD_PRIVACY) -> str:
         """Serialize one compact, canonical JSON line."""
         return format_json(self.to_dict(privacy=privacy), indent=None)
 
@@ -390,7 +391,7 @@ def write_records(
     path: str | Path,
     records: Iterable[DecisionRecord],
     *,
-    privacy: RecordPrivacy = RecordPrivacy(),
+    privacy: RecordPrivacy = _DEFAULT_RECORD_PRIVACY,
 ) -> int:
     """Atomically write compact JSONL records with owner-only permissions where supported."""
     if not isinstance(privacy, RecordPrivacy):
