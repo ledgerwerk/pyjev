@@ -1,4 +1,5 @@
 import json
+import os
 import stat
 from datetime import UTC, datetime
 
@@ -43,7 +44,8 @@ def test_jsonl_writes_and_parses_multiple_default_private_records(tmp_path) -> N
     assert all("state" not in record.to_dict() and "raw_response" not in record.to_dict() for record in loaded)
     assert "usage-secret" not in path.read_text(encoding="utf-8")
     assert "raw-secret" not in path.read_text(encoding="utf-8")
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 def test_jsonl_privacy_opt_ins_round_trip_with_restrictive_permissions(tmp_path) -> None:
@@ -57,7 +59,8 @@ def test_jsonl_privacy_opt_ins_round_trip_with_restrictive_permissions(tmp_path)
     assert line["raw_response"] == {"answer": "yes"}
     assert "state" not in loaded.to_dict()
     assert loaded.to_dict(privacy=RecordPrivacy(True, True))["state"] == {"ticket": "sensitive-record"}
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 def test_jsonl_parser_reports_invalid_records_independently(tmp_path) -> None:

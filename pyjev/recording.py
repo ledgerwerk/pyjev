@@ -392,7 +392,7 @@ def write_records(
     *,
     privacy: RecordPrivacy = RecordPrivacy(),
 ) -> int:
-    """Atomically write compact JSONL records with owner-only file permissions."""
+    """Atomically write compact JSONL records with owner-only permissions where supported."""
     if not isinstance(privacy, RecordPrivacy):
         raise TypeError("privacy must be a RecordPrivacy value")
     record_path = Path(path).expanduser()
@@ -404,7 +404,8 @@ def write_records(
             prefix=f".{record_path.name}.", suffix=".tmp", dir=record_path.parent
         )
         temporary_path = Path(temporary_name)
-        os.chmod(temporary_path, 0o600)
+        if os.name != "nt":
+            os.chmod(temporary_path, 0o600)
         count = 0
         with os.fdopen(temporary_fd, "w", encoding="utf-8", newline="\n") as stream:
             temporary_fd = None
