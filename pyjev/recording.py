@@ -58,7 +58,9 @@ class RecordPrivacy:
         if not isinstance(self.include_state, bool) or not isinstance(self.include_raw, bool):
             raise TypeError("record privacy opt-ins must be Boolean")
 
+
 _DEFAULT_RECORD_PRIVACY = RecordPrivacy()
+
 
 def _credential_key(key: str) -> bool:
     normalized = re.sub(r"[^a-z0-9]", "", key.lower())
