@@ -8,22 +8,22 @@ from pathlib import Path
 from typing import Any
 
 from .content import Entry
+from .context import (
+    prepare_named_execution,
+    resolve_named_decision,
+    validate_resolved_provider_capabilities,
+)
 from .decisions import (
     BoxDecision,
     BundleDecision,
     ChoiceDecision,
     Decision,
-    DecisionConfigError,
     NoulDecision,
     ScoreDecision,
     _is_json_content,
     decision_spec_fingerprint,
-    load_config,
 )
-from .identity import binding_hash as make_binding_hash
-from .identity import contract_hash as make_contract_hash
 from .questions import BoxQuestion, ChoiceQuestion, NoulQuestion, PortableQuestion, ScoreQuestion
-from .state import load_state_schema, project_state, validate_state
 
 
 def validate_choice_criteria(
@@ -187,64 +187,35 @@ def compile_decision(
     *,
     state: Any,
     config: str | Path | None = None,
+    provider: str | None = None,
     model: str | None = None,
+    assets: Mapping[str, Any] | None = None,
+    images: bool = False,
 ) -> CompiledDecision:
-    """Compile a named decision without constructing a client or calling an API.
-
-    Parameters
-    ----------
-    name:
-        Name declared in `.pyjev.toml`.
-    state:
-        State that would be sent to Jev.
-    config:
-        Optional explicit decision configuration path.
-    model:
-        Optional model override. It wins over the declaration's model.
-
-    Returns
-    -------
-    CompiledDecision
-        Immutable normalized request preview.
-    """
-    if not isinstance(name, str) or not name.strip():
-        raise DecisionConfigError("Decision name must be a nonempty string.")
-    loaded = load_config(config)
-    try:
-        decision = loaded.decisions[name]
-    except KeyError as exc:
-        raise DecisionConfigError(f"{loaded.path}: decision {name!r}: not found") from exc
-
-    provider_profile = None
-    provider_identity: Any = "typesafe"
-    if loaded.schema == 2:
-        binding = loaded.execution_bindings[name]
-        provider_name = binding.provider or loaded.default_provider
-        provider_profile = loaded.providers[provider_name]
-        provider_identity = provider_profile
-    default_model = provider_profile.default_model if provider_profile is not None else None
-    effective_model = model if model is not None else decision.model
-    if effective_model is None:
-        effective_model = default_model
-
-    state_contract = loaded.state_contracts.get(name)
-    state_schema = load_state_schema(state_contract, loaded.path, name)
-    validate_state(state, state_schema, loaded.path, name)
-    state_include = state_contract.state_include if state_contract is not None else None
-    state = project_state(state, state_include, loaded.path, name)
+    """Compile a named decision without constructing a client or calling an API."""
+    resolved = resolve_named_decision(name, config=config, provider=provider, model=model)
+    decision = resolved.decision
+    questions = _compile_questions(decision)
+    requires_images = isinstance(decision, BoxDecision) or (
+        isinstance(decision, BundleDecision)
+        and any(isinstance(child, BoxDecision) for child in decision.questions.values())
+    )
+    validate_resolved_provider_capabilities(
+        resolved,
+        questions,
+        assets=assets,
+        images=images or requires_images,
+    )
+    prepared = prepare_named_execution(resolved, state)
     return CompiledDecision(
         name=name,
         kind=type(decision).__name__.removesuffix("Decision").lower(),
-        state=state,
-        questions=_compile_questions(decision),
-        model=effective_model,
-        config_path=loaded.path,
-        schema=loaded.schema,
-        fingerprint=decision_spec_fingerprint(decision, schema=loaded.schema),
-        contract_hash=make_contract_hash(
-            decision,
-            state_schema=state_schema,
-            state_include=state_include,
-        ),
-        binding_hash=make_binding_hash(provider_identity, effective_model),
+        state=prepared.state,
+        questions=questions,
+        model=resolved.model,
+        config_path=resolved.config_path,
+        schema=resolved.schema_version,
+        fingerprint=decision_spec_fingerprint(decision, schema=resolved.schema_version),
+        contract_hash=resolved.contract_hash,
+        binding_hash=resolved.binding_hash,
     )

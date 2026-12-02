@@ -33,12 +33,23 @@ def _validator_class(schema: dict[str, Any] | bool) -> Any:
     return Draft202012Validator
 
 
+def _normalize_schema(schema: Any, config_path: Path, decision_name: str) -> Any:
+    try:
+        return json.loads(
+            json.dumps(schema, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise StateContractError(
+            f"{config_path}: decision {decision_name!r}: state schema must be JSON-compatible"
+        ) from exc
+
+
 def load_state_schema(
     contract: StateContract | None,
     config_path: Path,
     decision_name: str,
 ) -> dict[str, Any] | bool | None:
-    """Load an external schema and verify inline or loaded JSON Schema syntax."""
+    """Load external schema contents and verify normalized JSON Schema syntax."""
     if contract is None or contract.state_schema is None:
         return None
 
@@ -61,6 +72,7 @@ def load_state_schema(
         raise StateContractError(
             f"{config_path}: decision {decision_name!r}: state schema must be a JSON Schema object or boolean"
         )
+    schema = _normalize_schema(schema, config_path, decision_name)
     try:
         _validator_class(schema).check_schema(schema)
     except SchemaError as exc:

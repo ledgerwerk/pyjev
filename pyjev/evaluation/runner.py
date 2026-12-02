@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from ..batch import BatchResult, amap
+from ..context import ResolvedDecision
 from ..decisions import (
     BoxDecision,
     BundleDecision,
@@ -283,11 +284,14 @@ def _report(
     decision: Decision,
     dataset: EvaluationDataset,
     provider: str,
+    model: str | None,
+    requested_model: str | None,
+    contract_identity: str,
+    binding_identity: str,
+    policy_identity: str | None,
     policy: Policy | NamedPolicy | None,
     batch: BatchResult[_EvaluatedCase],
 ) -> EvaluationReport:
-    models = {record.result.model for record in batch.records if record.ok and record.result is not None}
-    model = next(iter(models)) if len(models) == 1 else decision.model if not models else None
     usage = {
         "input_tokens": batch.summary.input_tokens,
         "output_tokens": batch.summary.output_tokens,
@@ -301,12 +305,13 @@ def _report(
     )
     return EvaluationReport(
         decision_name=decision.name,
-        contract_hash=contract_hash(decision),
+        contract_hash=contract_identity,
         provider=provider,
         model=model,
-        binding_hash=binding_hash(provider, model),
+        requested_model=requested_model,
+        binding_hash=binding_identity,
         dataset_hash=dataset_hash(dataset),
-        policy_hash=policy_hash(policy) if policy is not None else None,
+        policy_hash=policy_identity,
         case_count=len(dataset.cases),
         usage=usage,
         metrics=_aggregate_metrics(decision, dataset, batch, policy),
@@ -321,6 +326,75 @@ def _provider_name(engine: Any) -> str:
     return name
 
 
+def _provider_binding_source(engine: Any) -> Any:
+    return getattr(engine, "_profile", None) or getattr(engine, "_engine_profile", None) or engine.provider
+
+
+def _validate_resolved_identity(
+    decision: Decision,
+    provider: str,
+    policy: Policy | NamedPolicy | None,
+    resolved: ResolvedDecision | None,
+) -> None:
+    if resolved is None:
+        return
+    if not isinstance(resolved, ResolvedDecision):
+        raise TypeError("resolved must be a ResolvedDecision")
+    if resolved.name != decision.name:
+        raise ValueError(f"resolved context targets {resolved.name!r}, not {decision.name!r}")
+    if resolved.provider.name != provider:
+        raise ValueError("resolved provider does not match the evaluation engine")
+    selected_policy_hash = policy_hash(policy) if policy is not None else None
+    if resolved.policy_hash != selected_policy_hash:
+        raise ValueError("resolved policy does not match the evaluation policy")
+
+
+def _report_model(
+    decision: Decision,
+    batch: BatchResult[_EvaluatedCase],
+    resolved: ResolvedDecision | None,
+) -> str | None:
+    models = {record.result.model for record in batch.records if record.ok and record.result is not None}
+    if len(models) == 1:
+        return next(iter(models))
+    if models:
+        return None
+    return resolved.model if resolved is not None else decision.model
+
+
+def _report_requested_model(
+    decision: Decision,
+    batch: BatchResult[_EvaluatedCase],
+    resolved: ResolvedDecision | None,
+) -> str | None:
+    requested_models = {
+        record.result.result.requested_model
+        for record in batch.records
+        if record.ok and record.result is not None and record.result.result.requested_model is not None
+    }
+    if len(requested_models) == 1:
+        return next(iter(requested_models))
+    if requested_models:
+        return None
+    return resolved.model if resolved is not None else decision.model
+
+
+def _report_identities(
+    decision: Decision,
+    policy: Policy | NamedPolicy | None,
+    binding_provider: Any,
+    model: str | None,
+    resolved: ResolvedDecision | None,
+) -> tuple[str, str, str | None]:
+    if resolved is not None:
+        return resolved.contract_hash, resolved.binding_hash, resolved.policy_hash
+    return (
+        contract_hash(decision),
+        binding_hash(binding_provider, model),
+        policy_hash(policy) if policy is not None else None,
+    )
+
+
 def evaluate_dataset(
     decision: Decision,
     dataset: EvaluationDataset,
@@ -329,6 +403,7 @@ def evaluate_dataset(
     policy: Policy | NamedPolicy | None = None,
     concurrency: int = 1,
     fail_fast: bool = False,
+    resolved: ResolvedDecision | None = None,
 ) -> EvaluationReport:
     """Evaluate cases with a synchronous engine on the caller thread.
 
@@ -339,6 +414,8 @@ def evaluate_dataset(
     _validate_decision_dataset(decision, dataset)
     _validate_policy(decision, policy)
     provider = _provider_name(engine)
+    _validate_resolved_identity(decision, provider, policy, resolved)
+    binding_provider = _provider_binding_source(engine)
     evaluate = engine.evaluate
     if inspect.iscoroutinefunction(evaluate):
         raise TypeError("evaluate_dataset requires a synchronous engine; use aevaluate_dataset")
@@ -367,7 +444,22 @@ def evaluate_dataset(
             fail_fast=fail_fast,
         )
 
-    return _report(decision, dataset, provider, policy, asyncio.run(run()))
+    batch = asyncio.run(run())
+    model = _report_model(decision, batch, resolved)
+    identities = _report_identities(decision, policy, binding_provider, model, resolved)
+    requested_model = _report_requested_model(decision, batch, resolved)
+    return _report(
+        decision,
+        dataset,
+        provider,
+        model,
+        requested_model,
+        identities[0],
+        identities[1],
+        identities[2],
+        policy,
+        batch,
+    )
 
 
 async def aevaluate_dataset(
@@ -378,11 +470,14 @@ async def aevaluate_dataset(
     policy: Policy | NamedPolicy | None = None,
     concurrency: int = 4,
     fail_fast: bool = False,
+    resolved: ResolvedDecision | None = None,
 ) -> EvaluationReport:
     """Evaluate cases through a native async engine with bounded concurrency."""
     _validate_decision_dataset(decision, dataset)
     _validate_policy(decision, policy)
     provider = _provider_name(engine)
+    _validate_resolved_identity(decision, provider, policy, resolved)
+    binding_provider = _provider_binding_source(engine)
     evaluate = engine.evaluate
     if not inspect.iscoroutinefunction(evaluate):
         raise TypeError("aevaluate_dataset requires a native async engine")
@@ -399,4 +494,18 @@ async def aevaluate_dataset(
         ids=[case.id for case in dataset.cases],
         fail_fast=fail_fast,
     )
-    return _report(decision, dataset, provider, policy, batch)
+    model = _report_model(decision, batch, resolved)
+    identities = _report_identities(decision, policy, binding_provider, model, resolved)
+    requested_model = _report_requested_model(decision, batch, resolved)
+    return _report(
+        decision,
+        dataset,
+        provider,
+        model,
+        requested_model,
+        identities[0],
+        identities[1],
+        identities[2],
+        policy,
+        batch,
+    )

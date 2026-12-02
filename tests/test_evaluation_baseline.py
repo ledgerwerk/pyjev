@@ -22,6 +22,7 @@ def evaluation_report() -> EvaluationReport:
         contract_hash="contract-identity",
         provider="typesafe",
         model="decision-model",
+        requested_model="decision-requested-model",
         binding_hash="binding-identity",
         dataset_hash="dataset-identity",
         policy_hash="policy-identity",
@@ -62,6 +63,8 @@ def test_baseline_save_and_load_round_trip_without_state_or_raw_payload(tmp_path
     assert [case.id for case in loaded.case_results] == ["z-case", "a-case"]
     assert loaded.case_results[1].error == report.case_results[1].error
     assert data["format"] == "pyjev.evaluation.baseline"
+    assert data["schema_version"] == 1
+    assert data["requested_model"] == "decision-requested-model"
     assert data["contract_hash"] == report.contract_hash
     assert data["binding_hash"] == report.binding_hash
     assert data["dataset_hash"] == report.dataset_hash
@@ -76,6 +79,15 @@ def test_baseline_save_and_load_round_trip_without_state_or_raw_payload(tmp_path
     original = destination.read_text(encoding="utf-8")
     save_baseline(destination, loaded)
     assert destination.read_text(encoding="utf-8") == original
+
+
+def test_baseline_accepts_schema_one_artifacts_without_requested_model() -> None:
+    data = EvaluationBaseline.from_report(evaluation_report()).to_dict()
+    del data["requested_model"]
+
+    loaded = EvaluationBaseline.from_dict(data)
+
+    assert loaded.requested_model is None
 
 
 def test_baseline_rejects_state_and_unknown_fields(tmp_path: Path) -> None:

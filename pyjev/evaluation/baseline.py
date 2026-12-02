@@ -38,6 +38,8 @@ class EvaluationBaseline:
     metrics: dict[str, Any]
     case_results: tuple[EvaluationCaseResult, ...]
 
+    requested_model: str | None = None
+
     def __post_init__(self) -> None:
         for field_name in ("decision_name", "contract_hash", "provider", "binding_hash", "dataset_hash"):
             value = getattr(self, field_name)
@@ -45,6 +47,8 @@ class EvaluationBaseline:
                 raise BaselineError(f"{field_name} must be a nonempty string")
         if self.model is not None and (not isinstance(self.model, str) or not self.model):
             raise BaselineError("model must be a nonempty string or null")
+        if self.requested_model is not None and (not isinstance(self.requested_model, str) or not self.requested_model):
+            raise BaselineError("requested_model must be a nonempty string or null")
         if self.policy_hash is not None and (not isinstance(self.policy_hash, str) or not self.policy_hash):
             raise BaselineError("policy_hash must be a nonempty string or null")
         if isinstance(self.case_count, bool) or not isinstance(self.case_count, int) or self.case_count < 0:
@@ -79,6 +83,7 @@ class EvaluationBaseline:
             contract_hash=report.contract_hash,
             provider=report.provider,
             model=report.model,
+            requested_model=report.requested_model,
             binding_hash=report.binding_hash,
             dataset_hash=report.dataset_hash,
             policy_hash=report.policy_hash,
@@ -106,7 +111,7 @@ class EvaluationBaseline:
             "metrics",
             "case_results",
         }
-        if not isinstance(data, Mapping) or set(data) != fields:
+        if not isinstance(data, Mapping) or not fields.issubset(data) or set(data) - fields - {"requested_model"}:
             raise BaselineError("baseline must contain exactly the supported fields")
         if data["format"] != BASELINE_FORMAT:
             raise BaselineError("baseline format is not supported")
@@ -129,6 +134,7 @@ class EvaluationBaseline:
             usage=dict(data["usage"]),
             metrics=dict(data["metrics"]),
             case_results=tuple(_case_result_from_dict(case) for case in data["case_results"]),
+            requested_model=data.get("requested_model"),
         )
         try:
             baseline.to_dict()
@@ -142,6 +148,7 @@ class EvaluationBaseline:
             contract_hash=self.contract_hash,
             provider=self.provider,
             model=self.model,
+            requested_model=self.requested_model,
             binding_hash=self.binding_hash,
             dataset_hash=self.dataset_hash,
             policy_hash=self.policy_hash,
@@ -153,10 +160,11 @@ class EvaluationBaseline:
 
     def to_dict(self) -> dict[str, Any]:
         """Return canonical report data with an explicit baseline schema marker."""
+        """Serialize the baseline with its own format marker and schema version."""
         return {
+            **self._report().to_dict(include_cases=True),
             "format": BASELINE_FORMAT,
             "schema_version": BASELINE_SCHEMA_VERSION,
-            **self._report().to_dict(include_cases=True),
         }
 
     def to_json(self, *, indent: int | None = 2) -> str:

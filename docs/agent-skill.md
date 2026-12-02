@@ -17,6 +17,10 @@ Its workflow is deliberately inspect-first:
 6. preserve uncertainty and metadata unless a scalar is explicitly safe;
 7. apply confidence thresholds as caller policy;
 8. keep deterministic constraints in normal application code.
+9. test labeled behavior and create or check reviewed baselines;
+10. append decision records with state and raw payload omitted by default;
+11. replay typed results under a named policy without credentials or provider calls;
+12. re-evaluate only records with explicitly included state, and write results to a separate append-only output log.
 
 The skill also documents credential-safe setup, `auth test`, and pyjev's
 project-specific exit codes. It does not expose a generic primitive MCP server;

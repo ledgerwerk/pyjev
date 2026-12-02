@@ -4,6 +4,7 @@ import ast
 import json
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from pyjev import BoxDecision, BoxQuestion, ChoiceQuestion, NoulQuestion, ScoreQuestion, compile_decision
@@ -266,3 +267,35 @@ def test_compile_schema1_keeps_the_historical_fingerprint_and_emits_identities(t
     assert payload["decision"]["fingerprint"] == compiled.fingerprint
     assert len(payload["decision"]["contract_hash"]) == 64
     assert len(payload["decision"]["binding_hash"]) == 64
+
+
+def test_compile_checks_provider_capabilities_offline_without_credentials_or_clients(
+    tmp_path: Path, monkeypatch
+) -> None:
+    path = tmp_path / ".pyjev.toml"
+    path.write_text(
+        '[pyjev]\nschema = 2\ndefault_provider = "liquid"\n\n'
+        '[decision.find-mug]\ntype = "box"\nquestion = "Find the mug"\n',
+        encoding="utf-8",
+    )
+
+    def unexpected_call(*args, **kwargs):
+        raise AssertionError("compile must not look up credentials or construct a provider client")
+
+    import pyjev.engine as engine_module
+    import pyjev.providers.system_one as system_one_module
+    import pyjev.providers.typesafe as typesafe_module
+    from pyjev.providers.capabilities import ProviderCapabilityError
+
+    monkeypatch.delenv("LIQUID_API_KEY", raising=False)
+    monkeypatch.setattr(engine_module, "_make_sync_provider", unexpected_call)
+    monkeypatch.setattr(engine_module, "_make_async_provider", unexpected_call)
+    monkeypatch.setattr(system_one_module, "get_api_key", unexpected_call)
+    monkeypatch.setattr(typesafe_module, "get_api_key", unexpected_call)
+
+    with pytest.raises(ProviderCapabilityError, match="does not support images"):
+        compile_decision("find-mug", state={"photo": "local placeholder"}, config=path)
+
+    result = runner.invoke(app, ["decision", "compile", "find-mug", "--config", str(path)])
+    assert result.exit_code == 2
+    assert "does not support images" in result.output

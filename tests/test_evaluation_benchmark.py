@@ -14,6 +14,7 @@ def _report(provider: str, dataset_hash: str = "dataset-hash", *, failed: bool =
         provider=provider,
         model=f"{provider}-model",
         binding_hash=f"{provider}-binding",
+        requested_model=f"{provider}-requested-model",
         dataset_hash=dataset_hash,
         policy_hash=None,
         case_count=1,
@@ -36,6 +37,7 @@ def test_benchmark_run_captures_usage_client_latency_and_excludes_case_details()
     run = BenchmarkRun.from_report(_report("typesafe", failed=True), client_elapsed_seconds=2.0)
 
     payload = run.to_dict()
+    assert payload["requested_model"] == "typesafe-requested-model"
     assert payload["usage"] == {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
     assert payload["failed_cases"] == 1
     assert payload["client_observed_latency"] == {

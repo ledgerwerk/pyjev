@@ -133,6 +133,31 @@ def test_why_pyjev_page_and_cross_links_explain_the_product_boundary() -> None:
     assert 'readme = "README.md"' in project
 
 
+def test_decision_lifecycle_recording_metadata_and_release_gates_are_documented() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    cli = (ROOT / "docs" / "cli.md").read_text(encoding="utf-8")
+    recording = (ROOT / "docs" / "recording.md").read_text(encoding="utf-8")
+    evaluation = (ROOT / "docs" / "evaluation.md").read_text(encoding="utf-8")
+    skill = (ROOT / "skills" / "pyjev" / "SKILL.md").read_text(encoding="utf-8")
+    project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+
+    assert readme.index("Run decisions through a lifecycle") < readme.index(
+        "Run the same contract with another provider"
+    )
+    assert "pyjev decision baseline" in readme
+    assert "decision replay" in cli and "decision reevaluate" in cli
+    assert "makes no provider calls" in cli
+    assert "append_record" in recording and "--record-state" in recording and "--record-raw" in recording
+    assert "append-only output log" in recording
+    assert "--binding typesafe:jev-latest" in evaluation
+    assert "Replay reconstructs" in skill and "caller code still owns" in skill
+    assert 'description = "Decisions as Code for System One models in Python."' in project
+    assert "ruff format --check ." in workflow
+    assert "python docs/make.py" in workflow
+    assert "python -m build" in workflow and "twine check dist/*" in workflow
+
+
 def test_readme_fenced_code_blocks_are_balanced() -> None:
     opening: tuple[str, int, int] | None = None
     for line_number, line in enumerate((ROOT / "README.md").read_text(encoding="utf-8").splitlines(), start=1):

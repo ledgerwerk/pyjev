@@ -64,7 +64,7 @@ def test_replay_reconstructs_noul_and_score_results() -> None:
 
     score_decision = ScoreDecision(name="priority", question="Priority", levels=("Low", "High"))
     score = ScoreResult(
-        value=0.75,
+        value=1.5,
         confidence=0.8,
         probabilities={0: 0.1, 1: 0.9},
         legend={0: "Low", 1: "High"},
@@ -78,6 +78,19 @@ def test_replay_reconstructs_noul_and_score_results() -> None:
     assert isinstance(noul_replay.outcome, Accepted)
     assert isinstance(score_replay.outcome, Accepted)
     assert score_replay.outcome.result.probabilities == {0: 0.1, 1: 0.9}
+    assert score_replay.outcome.result.value == 1.5
+    assert score_replay.outcome.result.provider == "typesafe"
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), "1.5", True])
+def test_score_replay_rejects_non_finite_or_non_numeric_values(value) -> None:
+    decision = ScoreDecision(name="priority", question="Priority", levels=("Low", "High"))
+    score = ScoreResult(0.75, 0.8, {0: 0.1, 1: 0.9}, {0: "Low", 1: "High"}, "model-1", {}, {})
+    payload = DecisionRecord.from_result(decision, score, "typesafe").to_dict()
+    payload["result"]["value"] = value
+
+    with pytest.raises(RecordError):
+        replay_record(payload, ConfidencePolicy(0.5))
 
 
 def test_replay_applies_policy_to_each_bundle_answer() -> None:

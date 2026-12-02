@@ -10,6 +10,9 @@ from typing import Any, Literal
 from ..batch import BatchError
 from ..output import format_json
 
+REPORT_FORMAT = "pyjev.evaluation.report"
+REPORT_SCHEMA_VERSION = 1
+
 
 def _json_value(value: Any) -> Any:
     if value is None or isinstance(value, (str, bool, int)):
@@ -90,14 +93,18 @@ class EvaluationReport:
     usage: dict[str, int]
     metrics: dict[str, Any]
     case_results: tuple[EvaluationCaseResult, ...]
+    requested_model: str | None = None
 
     def to_dict(self, *, include_cases: bool = True) -> dict[str, Any]:
-        """Return JSON-compatible reproducibility metadata and results, never state or raw data."""
+        """Return a versioned, JSON-compatible report without state or raw data."""
         data: dict[str, Any] = {
+            "format": REPORT_FORMAT,
+            "schema_version": REPORT_SCHEMA_VERSION,
             "decision_name": self.decision_name,
             "contract_hash": self.contract_hash,
             "provider": self.provider,
             "model": self.model,
+            "requested_model": self.requested_model,
             "binding_hash": self.binding_hash,
             "dataset_hash": self.dataset_hash,
             "policy_hash": self.policy_hash,

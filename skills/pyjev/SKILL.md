@@ -45,7 +45,7 @@ pyjev provider show typesafe --json
 pyjev provider show liquid --json
 ```
 
-Use only capabilities displayed for the selected adapter. A configured endpoint does not imply support for every primitive, image, bundle, or model listing operation. Specify `--provider` on execution and evaluation commands when selecting a profile; PyJev never switches providers after an error. `models --provider` is available only when that adapter advertises model listing.
+Use only capabilities displayed for the selected adapter. A configured endpoint does not imply support for every primitive, image, bundle, or model listing operation. Schema 2 may select a decision-level provider or configured default; an explicit call provider overrides the engine provider and configured binding. Provider selection is never inferred from which credentials happen to exist. Pass `--provider` when intentionally overriding a binding or selecting a provider for a direct primitive or evaluation. PyJev never switches providers after an error. `models --provider` is available only when that adapter advertises model listing.
 
 ## Execute deliberately
 
@@ -102,7 +102,22 @@ dataset = load_dataset("tests/route.jsonl", decision)
 
 `pyjev decision test ROUTE --dataset tests/route.jsonl --provider typesafe --max-failed-cases 0 --json` executes the selected provider. Protect the dataset because its state is sent to that provider. Add measured accuracy or error-rate assertions only when the labeled sample justifies them. Exit code `4` means an evaluation quality assertion failed, not a transport failure.
 
-Use `decision diff BASELINE CANDIDATE` for a provider-free comparison of saved baselines. `decision check ROUTE --dataset ... --baseline ... --provider ...` performs a live evaluation and compares it with an approved baseline. Calibration and benchmarking also make provider requests; select every provider explicitly and protect their credentials. Evaluation reports omit state and raw payloads by default, but baselines retain case IDs, expected values, and predictions. Review artifacts before sharing them.
+Use `decision diff BASELINE CANDIDATE` for a provider-free comparison of saved baselines. `decision check ROUTE --dataset ... --baseline ... --provider ...` performs a live evaluation and compares it with an approved baseline. Calibration and benchmarking also make provider requests; verify the resolved binding or provide every provider/model binding explicitly, and protect credentials. Evaluation reports omit state and raw payloads by default, but baselines retain case IDs, expected values, and predictions. Review artifacts before sharing them.
+
+## Baselines, records, replay, and re-evaluation
+
+Use `decision test`, `decision baseline`, and `decision check` to establish and compare labeled behavior. These commands make provider requests; select the provider deliberately and protect credentials. Baseline creation does not replace an existing file without `--force`.
+
+`decide --record PATH` appends JSONL history. State and raw provider data are omitted by default; `--record-state` and `--record-raw` require `--record` and should be used only for a documented need. Credentials are redacted even with opt-ins.
+
+```bash
+pyjev decide DECISION --provider typesafe --record .pyjev/records/decision.jsonl --record-state
+pyjev decision replay .pyjev/records/decision.jsonl --config .pyjev.toml --policy production --json
+pyjev decision reevaluate .pyjev/records/decision.jsonl --config .pyjev.toml \
+  --provider typesafe --out .pyjev/records/reevaluated.jsonl --json
+```
+
+Replay reconstructs the recorded typed result and applies a configured or explicit local named policy without credentials or provider calls. Re-evaluation is a new live request. It requires explicitly recorded state, validates it against the current contract before provider construction, uses the recorded provider unless overridden, and appends to a separate `--out` file without changing the source log. The report compares results and policy outcomes; caller code still owns authorization and all side effects.
 
 ## Choosing a semantic recipe
 

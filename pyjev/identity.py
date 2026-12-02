@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from typing import Any
 
 from .decisions import (
@@ -18,6 +18,8 @@ from .decisions import (
     ScoreDecision,
     decision_to_dict,
 )
+from .providers.profiles import ProviderProfile
+from .providers.registry import ProviderNotFoundError, get_provider_profile
 
 _DECISION_TYPES = (NoulDecision, ChoiceDecision, ScoreDecision, BoxDecision, BundleDecision)
 _RUNTIME_FIELDS = {"provider", "model", "policy"}
@@ -73,23 +75,78 @@ def contract_hash(
     return canonical_hash({"contract": contract})
 
 
-def _provider_value(provider: Any) -> Any:
-    if hasattr(provider, "to_dict") and callable(provider.to_dict):
-        return provider.to_dict()
-    if is_dataclass(provider) and not isinstance(provider, type):
-        return asdict(provider)
-    return provider
+@dataclass(frozen=True, slots=True)
+class ExecutionBindingIdentity:
+    provider: str
+    adapter: str
+    model: str | None
+    base_url: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "adapter": self.adapter,
+            "base_url": self.base_url,
+            "model": self.model,
+        }
+
+
+def execution_binding_identity(provider: Any, model: str | None = None) -> ExecutionBindingIdentity:
+    """Normalize provider inputs to execution-relevant binding fields."""
+    adapter_override = None
+    base_url_override = None
+    override_base_url = False
+    if isinstance(provider, ExecutionBindingIdentity):
+        if model is None:
+            return provider
+        return ExecutionBindingIdentity(provider.provider, provider.adapter, model, provider.base_url)
+    if isinstance(provider, ExecutionBinding):
+        model = model if model is not None else provider.model
+        provider = provider.provider or "typesafe"
+    elif isinstance(provider, Mapping) and "provider" in provider:
+        model = model if model is not None else provider.get("model")
+        adapter_override = provider.get("adapter")
+        override_base_url = "base_url" in provider
+        base_url_override = provider.get("base_url")
+        provider = provider["provider"] or "typesafe"
+
+    if isinstance(provider, ProviderProfile):
+        name = provider.name
+        adapter = provider.adapter
+        base_url = provider.base_url
+    elif isinstance(provider, str):
+        name = provider
+        try:
+            profile = get_provider_profile(provider)
+        except ProviderNotFoundError:
+            adapter = "unresolved"
+            base_url = None
+        else:
+            adapter = profile.adapter
+            base_url = profile.base_url
+    else:
+        name = getattr(provider, "name", None)
+        if not isinstance(name, str) or not name:
+            raise TypeError("provider must expose a nonempty name")
+        adapter = getattr(provider, "adapter", None)
+        if not isinstance(adapter, str) or not adapter:
+            provider_type = type(provider)
+            adapter = f"{provider_type.__module__}.{provider_type.__qualname__}"
+        base_url = getattr(provider, "base_url", None)
+
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("provider name must be nonempty")
+    if isinstance(adapter_override, str) and adapter_override:
+        adapter = adapter_override
+    if override_base_url:
+        base_url = base_url_override
+    return ExecutionBindingIdentity(name, adapter, model, base_url)
 
 
 def binding_hash(provider: Any, model: str | None = None) -> str:
-    """Hash a provider/model binding, accepting a profile or binding object."""
-    if isinstance(provider, ExecutionBinding):
-        model = model if model is not None else provider.model
-        provider = provider.provider
-    elif isinstance(provider, Mapping) and "provider" in provider:
-        model = model if model is not None else provider.get("model")
-        provider = provider["provider"]
-    return canonical_hash({"binding": {"provider": _provider_value(provider), "model": model}})
+    """Hash the normalized provider, adapter, model, and base URL binding."""
+    identity = execution_binding_identity(provider, model)
+    return canonical_hash({"binding": identity.to_dict()})
 
 
 def _policy_value(policy: Any) -> Any:
@@ -122,7 +179,9 @@ def execution_hash(contract: str, binding: str, policy: str | None = None) -> st
 
 def dataset_hash(dataset: Any) -> str:
     """Hash a dataset's canonical JSON representation."""
-    if hasattr(dataset, "to_dict") and callable(dataset.to_dict):
+    if hasattr(dataset, "identity_dict") and callable(dataset.identity_dict):
+        dataset = dataset.identity_dict()
+    elif hasattr(dataset, "to_dict") and callable(dataset.to_dict):
         dataset = dataset.to_dict()
     elif is_dataclass(dataset) and not isinstance(dataset, type):
         dataset = asdict(dataset)

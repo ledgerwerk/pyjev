@@ -1,8 +1,11 @@
 import json
 from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from pyjev.context import ResolvedDecision
 from pyjev.decisions import ChoiceDecision
 from pyjev.policy import ConfidencePolicy
 from pyjev.recording import DecisionRecord, RecordError, RecordPrivacy
@@ -31,6 +34,8 @@ def _record() -> DecisionRecord:
             "json_echo": '{"api_key":"json-inline-secret"}',
         },
         request_id="request-1",
+        provider="liquid",
+        requested_model="requested-model",
     )
     return DecisionRecord.from_result(
         decision,
@@ -54,6 +59,10 @@ def test_decision_record_defaults_exclude_state_and_raw_and_have_canonical_schem
     assert payload["timestamp"] == "2025-01-02T03:04:05.000000Z"
     assert payload["decision"]["name"] == "route"
     assert payload["execution"]["provider"] == "liquid"
+    assert payload["execution"]["requested_model"] == "requested-model"
+    legacy_payload = json.loads(serialized)
+    legacy_payload["execution"].pop("requested_model")
+    assert DecisionRecord.from_dict(legacy_payload).requested_model is None
     assert payload["result"] == {
         "type": "choice",
         "value": "yes",
@@ -119,3 +128,30 @@ def test_record_privacy_requires_boolean_opt_ins_and_timestamp_timezone() -> Non
             "typesafe",
             timestamp=datetime(2025, 1, 2),
         )
+
+
+def test_from_result_uses_resolved_context_identities() -> None:
+    decision = ChoiceDecision(name="route", question="Choose a route", options={"yes": "Yes", "no": "No"})
+    result = ChoiceResult("yes", 0.9, {"yes": 0.9}, "returned-model", {}, {})
+    resolved = ResolvedDecision(
+        name="route",
+        decision=decision,
+        config_path=Path(".pyjev.toml"),
+        schema_version=2,
+        provider=SimpleNamespace(name="liquid", adapter="system-one-sdk", base_url="https://api.liquid.ai/decisions"),
+        model="requested-model",
+        policy_name=None,
+        policy=None,
+        state_schema={"type": "object"},
+        state_include=("ticket",),
+        contract_hash="resolved-contract-hash",
+        binding_hash="resolved-binding-hash",
+        policy_hash=None,
+    )
+
+    record = DecisionRecord.from_result(decision, result, "liquid", resolved=resolved)
+
+    assert record.contract_hash == "resolved-contract-hash"
+    assert record.binding_hash == "resolved-binding-hash"
+    assert record.model == "returned-model"
+    assert record.requested_model == "requested-model"

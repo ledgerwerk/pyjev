@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol, TypeAlias, runtime_checkable
 
 from ..questions import PortableQuestion
@@ -29,6 +29,23 @@ class ProviderResponse:
     usage: dict[str, Any]
     request_id: str | None
     raw: dict[str, Any] | None
+    requested_model: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "answers",
+            {
+                name: replace(
+                    answer,
+                    provider=self.provider,
+                    requested_model=(
+                        self.requested_model if self.requested_model is not None else answer.requested_model
+                    ),
+                )
+                for name, answer in self.answers.items()
+            },
+        )
 
 
 @runtime_checkable

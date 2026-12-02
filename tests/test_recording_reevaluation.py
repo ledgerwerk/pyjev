@@ -2,6 +2,7 @@ import pytest
 
 from pyjev.decisions import ChoiceDecision
 from pyjev.engine import DecisionEngine
+from pyjev.identity import binding_hash
 from pyjev.providers import ProviderCapabilities, ProviderRequest, ProviderResponse
 from pyjev.recording import DecisionRecord, RecordError, reevaluate_record
 from pyjev.results import ChoiceResult
@@ -66,6 +67,7 @@ def test_reevaluation_uses_recorded_state_and_explicit_engine(tmp_path) -> None:
     assert provider.requests[0].model == "old-model"
     assert reevaluated.record_id != record.record_id
     assert reevaluated.provider == "fake"
+    assert reevaluated.binding_hash == binding_hash(provider, "old-model")
     assert reevaluated.result["value"] == "yes"
     assert reevaluated._has_state is True
     assert "state" not in reevaluated.to_dict()

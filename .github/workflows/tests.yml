@@ -23,8 +23,10 @@ jobs:
         run: python -m pytest
       - name: Lint
         run: ruff check .
+      - name: Check formatting
+        run: ruff format --check .
       - name: Build documentation
-        run: python docs/make.py html
+        run: python docs/make.py
       - name: Build package
         run: python -m build
       - name: Check distributions

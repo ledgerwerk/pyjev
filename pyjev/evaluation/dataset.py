@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from dataclasses import dataclass, field
@@ -27,6 +28,13 @@ class DatasetError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class DatasetAsset:
+    path: str
+    sha256: str
+    runtime_value: Any = field(repr=False, compare=False)
+
+
+@dataclass(frozen=True, slots=True)
 class EvaluationCase:
     id: str
     state: Any
@@ -36,6 +44,7 @@ class EvaluationCase:
     tags: tuple[str, ...] | None = None
     tolerance: float | None = None
     min_iou: float | None = None
+    asset_identities: dict[str, DatasetAsset] = field(default_factory=dict, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         """Return the JSONL case without materialized asset objects."""
@@ -50,6 +59,12 @@ class EvaluationCase:
             record["min_iou"] = self.min_iou
         return record
 
+    def identity_dict(self) -> dict[str, Any]:
+        """Return a dataset identity representation with content-addressed assets."""
+        record = self.to_dict()
+        record["state"] = _identity_value(self.source_state, self.asset_identities)
+        return record
+
 
 @dataclass(frozen=True, slots=True)
 class EvaluationDataset:
@@ -60,6 +75,10 @@ class EvaluationDataset:
     def to_dict(self) -> dict[str, Any]:
         """Return the dataset content, excluding its local file path."""
         return {"cases": [case.to_dict() for case in self.cases]}
+
+    def identity_dict(self) -> dict[str, Any]:
+        """Return canonical dataset content with assets represented by path and digest."""
+        return {"cases": [case.identity_dict() for case in self.cases]}
 
 
 def _reject_json_constant(value: str) -> None:
@@ -157,12 +176,35 @@ def _validate_case_options(
     return tolerance, min_iou
 
 
+def _identity_value(value: Any, asset_identities: dict[str, DatasetAsset]) -> Any:
+    if isinstance(value, dict):
+        if set(value) == {"asset"} and isinstance(value["asset"], str):
+            identity = asset_identities.get(value["asset"])
+            if identity is not None:
+                return {"asset": identity.path, "sha256": identity.sha256}
+        return {key: _identity_value(child, asset_identities) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_identity_value(child, asset_identities) for child in value]
+    return value
+
+
+def _asset_identity_path(asset_path: str, file_path: Path, dataset_dir: Path) -> str:
+    reference = Path(asset_path)
+    if reference.is_absolute():
+        try:
+            return file_path.resolve().relative_to(dataset_dir.resolve()).as_posix()
+        except ValueError:
+            return file_path.name
+    return reference.as_posix()
+
+
 def _materialize_assets(
     value: Any,
     dataset_dir: Path,
     path: Path,
     line_number: int,
     case_id: str,
+    asset_identities: dict[str, DatasetAsset],
 ) -> Any:
     if isinstance(value, dict):
         if "asset" in value:
@@ -182,12 +224,21 @@ def _materialize_assets(
                 ) from exc
             if not image_data:
                 raise _expected_error(path, line_number, case_id, f"referenced asset {asset_path!r} is empty")
-            return Image(image_data)
+            dataset_asset = DatasetAsset(
+                path=_asset_identity_path(asset_path, file_path, dataset_dir),
+                sha256=hashlib.sha256(image_data).hexdigest(),
+                runtime_value=Image(image_data),
+            )
+            asset_identities[asset_path] = dataset_asset
+            return dataset_asset.runtime_value
         return {
-            key: _materialize_assets(child, dataset_dir, path, line_number, case_id) for key, child in value.items()
+            key: _materialize_assets(child, dataset_dir, path, line_number, case_id, asset_identities)
+            for key, child in value.items()
         }
     if isinstance(value, list):
-        return [_materialize_assets(child, dataset_dir, path, line_number, case_id) for child in value]
+        return [
+            _materialize_assets(child, dataset_dir, path, line_number, case_id, asset_identities) for child in value
+        ]
     return value
 
 
@@ -224,7 +275,8 @@ def _parse_case(
         tags = tuple(tags)
 
     source_state = record["state"]
-    state = _materialize_assets(source_state, dataset_dir, path, line_number, case_id)
+    asset_identities: dict[str, DatasetAsset] = {}
+    state = _materialize_assets(source_state, dataset_dir, path, line_number, case_id, asset_identities)
     return EvaluationCase(
         id=case_id,
         state=state,
@@ -234,6 +286,7 @@ def _parse_case(
         tags=tags,
         tolerance=tolerance,
         min_iou=min_iou,
+        asset_identities=asset_identities,
     )
 
 

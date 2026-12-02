@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pyjev"
 dynamic = ["version"]
-description = "Reusable, inspectable Jev decision contracts for Python applications and automation."
+description = "Decisions as Code for System One models in Python."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 authors = [{ name = "holgern" }]
-keywords = ["jev", "typesafe", "ai", "decision", "cli"]
+keywords = ["decision-model", "system-one", "jev", "typesafe", "liquid", "semantic", "evaluation"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: Console",
@@ -74,7 +74,7 @@ pythonpath = ["."]
 [tool.ruff]
 target-version = "py311"
 line-length = 120
-extend-exclude = ["pyjev_box_advanced_support_implementation_brief.md"]
+extend-exclude = ["01_todo.md", "pyjev_box_advanced_support_implementation_brief.md"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]

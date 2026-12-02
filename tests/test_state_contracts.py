@@ -147,6 +147,9 @@ def test_external_schema_content_not_path_affects_compiled_contract_identity(tmp
     first_config = external_config(tmp_path / "first", schema)
     second_config = external_config(tmp_path / "second", schema)
 
+    from pyjev.context import resolve_named_decision
+
+    assert resolve_named_decision("route", config=first_config).state_schema == schema
     first = compile_decision("route", state={"subject": "refund"}, config=first_config)
     second = compile_decision("route", state={"subject": "refund"}, config=second_config)
     assert first.contract_hash == second.contract_hash
@@ -184,6 +187,15 @@ def test_boolean_inline_schema_is_supported(tmp_path: Path) -> None:
     )
     with pytest.raises(StateValidationError):
         compile_decision("route", state={}, config=config)
+
+
+def test_state_schema_normalization_rejects_non_json_values(tmp_path: Path) -> None:
+    from pyjev.decisions import StateContract
+    from pyjev.state import load_state_schema
+
+    contract = StateContract(state_schema={"type": "number", "maximum": float("nan")})
+    with pytest.raises(StateContractError, match="state schema must be JSON-compatible"):
+        load_state_schema(contract, tmp_path / ".pyjev.toml", "route")
 
 
 def test_convenience_decide_validates_before_jev_construction(tmp_path: Path, monkeypatch) -> None:

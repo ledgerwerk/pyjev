@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from inspect import iscoroutinefunction
 from pathlib import Path
 from types import TracebackType
@@ -10,15 +11,14 @@ from typing import Any, cast
 
 from .compile import _compile_questions, validate_choice_criteria, validate_runtime_decision, validate_score_levels
 from .content import Entry
+from .context import prepare_named_execution, resolve_execution_model, resolve_named_decision
 from .decisions import (
     BoxDecision,
     BundleDecision,
     ChoiceDecision,
     Decision,
-    DecisionConfigError,
     NoulDecision,
     ScoreDecision,
-    load_config,
 )
 from .providers import (
     AsyncDecisionProvider,
@@ -27,7 +27,6 @@ from .providers import (
     ProviderProfile,
     ProviderRequest,
     ProviderResponse,
-    resolve_model,
     resolve_provider,
     validate_provider_request,
 )
@@ -35,7 +34,6 @@ from .providers.system_one import AsyncSystemOneSDKAdapter, SystemOneSDKAdapter
 from .providers.typesafe import AsyncTypeSafeAdapter, TypeSafeAdapter
 from .questions import PortableQuestion
 from .results import BoxResult, BundleResult, ChoiceResult, NoulResult, PrimitiveResult, ScoreResult
-from .state import load_state_schema, project_state, validate_state
 
 
 def _has_async_provider_methods(provider: object) -> bool:
@@ -51,18 +49,51 @@ def _load_validated_named_decision(
     state: Any,
     config: str | Path | None,
 ) -> tuple[Decision, Any]:
-    if not isinstance(name, str) or not name.strip():
-        raise DecisionConfigError("Decision name must be a nonempty string.")
-    loaded = load_config(config)
-    try:
-        decision = loaded.decisions[name]
-    except KeyError as exc:
-        raise DecisionConfigError(f"{loaded.path}: decision {name!r}: not found") from exc
-    state_contract = loaded.state_contracts.get(name)
-    state_schema = load_state_schema(state_contract, loaded.path, name)
-    validate_state(state, state_schema, loaded.path, name)
-    include_paths = state_contract.state_include if state_contract is not None else None
-    return decision, project_state(state, include_paths, loaded.path, name)
+    resolved = resolve_named_decision(name, config=config)
+    prepared = prepare_named_execution(resolved, state)
+    return resolved.decision, prepared.state
+
+
+def _make_sync_provider(
+    profile: ProviderProfile,
+    *,
+    api_key: str | None,
+    model: str | None,
+    timeout: float | None,
+    images: bool,
+    base_url: str | None,
+) -> DecisionProvider:
+    if profile.adapter == "typesafe-sdk":
+        return TypeSafeAdapter(api_key=api_key, model=model, timeout=timeout, images=images, base_url=base_url)
+    return SystemOneSDKAdapter(
+        profile,
+        api_key=api_key,
+        model=model,
+        timeout=timeout,
+        images=images,
+        base_url=base_url,
+    )
+
+
+def _make_async_provider(
+    profile: ProviderProfile,
+    *,
+    api_key: str | None,
+    model: str | None,
+    timeout: float | None,
+    images: bool,
+    base_url: str | None,
+) -> AsyncDecisionProvider:
+    if profile.adapter == "typesafe-sdk":
+        return AsyncTypeSafeAdapter(api_key=api_key, model=model, timeout=timeout, images=images, base_url=base_url)
+    return AsyncSystemOneSDKAdapter(
+        profile,
+        api_key=api_key,
+        model=model,
+        timeout=timeout,
+        images=images,
+        base_url=base_url,
+    )
 
 
 class DecisionEngine:
@@ -71,7 +102,7 @@ class DecisionEngine:
     def __init__(
         self,
         *,
-        provider: str | DecisionProvider = "typesafe",
+        provider: str | ProviderProfile | DecisionProvider | None = None,
         api_key: str | None = None,
         model: str | None = None,
         timeout: float | None = None,
@@ -79,55 +110,85 @@ class DecisionEngine:
         base_url: str | None = None,
     ) -> None:
         self._profile: ProviderProfile | None = None
-        self._model: str | None = None
+        self._engine_profile: ProviderProfile | None = None
+        self._provider_name: str | None = None
+        self._provider: DecisionProvider | None = None
+        self._injected_provider = False
+        self._owns_provider = False
+        self._owned_providers: list[DecisionProvider] = []
+        self._api_key = api_key
+        self._model_override = model
+        self._timeout = timeout
         self._images = images
+        self._base_url = base_url
 
-        if not isinstance(provider, str):
+        if isinstance(provider, ProviderProfile):
+            self._engine_profile = provider
+        elif isinstance(provider, str):
+            self._provider_name = provider
+            try:
+                self._engine_profile = resolve_provider(explicit=provider)
+            except ProviderConfigError:
+                self._engine_profile = None
+        elif provider is not None:
             if any(value is not None for value in (api_key, model, timeout, base_url)) or images:
                 raise ProviderConfigError("provider construction options cannot be used with an injected provider")
             if not isinstance(provider, DecisionProvider) or _has_async_provider_methods(provider):
                 raise ProviderConfigError("provider must implement the synchronous DecisionProvider protocol")
             self._provider = provider
-            self._owns_provider = False
+            self._injected_provider = True
             return
 
-        profile = resolve_provider(explicit=provider)
-        self._profile = profile
-        self._model = resolve_model(profile, explicit=model)
-        if profile.adapter == "typesafe-sdk":
-            self._provider = TypeSafeAdapter(
+        if self._engine_profile is not None:
+            self._provider = _make_sync_provider(
+                self._engine_profile,
                 api_key=api_key,
-                model=self._model,
+                model=model,
                 timeout=timeout,
                 images=images,
                 base_url=base_url,
             )
-        else:
-            self._provider = SystemOneSDKAdapter(
-                profile,
-                api_key=api_key,
-                model=self._model,
-                timeout=timeout,
-                images=images,
-                base_url=base_url,
-            )
+            self._profile = self._engine_profile
+            self._owned_providers.append(self._provider)
+            self._owns_provider = True
+
+    def _ensure_provider(self, profile: ProviderProfile | None = None) -> DecisionProvider:
+        if self._injected_provider:
+            return cast(DecisionProvider, self._provider)
+        selected_profile = profile or self._engine_profile or resolve_provider(explicit=self._provider_name)
+        if self._provider is not None and self._profile == selected_profile:
+            return self._provider
+        self._provider = _make_sync_provider(
+            selected_profile,
+            api_key=self._api_key,
+            model=self._model_override,
+            timeout=self._timeout,
+            images=self._images,
+            base_url=self._base_url,
+        )
+        self._profile = selected_profile
+        self._owned_providers.append(self._provider)
         self._owns_provider = True
+        return self._provider
 
     @property
     def provider(self) -> DecisionProvider:
-        """Return the configured provider adapter."""
-        return self._provider
+        """Return the active provider adapter, creating the default lazily."""
+        return self._ensure_provider()
 
     @property
     def native_client(self) -> Any | None:
         """Return the adapter's native client when it exposes one."""
-        return getattr(self._provider, "client", None)
+        return getattr(self.provider, "client", None)
 
     def _effective_model(self, explicit: str | None, decision_model: str | None = None) -> str | None:
-        if self._profile is None:
-            return explicit if explicit is not None else decision_model
-        configured_model = explicit if explicit is not None else self._model
-        return resolve_model(self._profile, explicit=configured_model, decision_model=decision_model)
+        profile = self._engine_profile or resolve_provider(explicit=self._provider_name)
+        return resolve_execution_model(
+            call_model=explicit,
+            engine_model=self._model_override,
+            decision_model=decision_model,
+            provider_default=None if self._injected_provider else profile.default_model,
+        )
 
     def _execute(
         self,
@@ -136,15 +197,21 @@ class DecisionEngine:
         *,
         model: str | None,
         assets: Mapping[str, Any] | None,
+        provider: DecisionProvider | None = None,
     ) -> ProviderResponse:
+        selected_provider = provider if provider is not None else self._ensure_provider()
         validate_provider_request(
-            self._provider.name,
-            self._provider.capabilities,
+            selected_provider.name,
+            selected_provider.capabilities,
             questions=questions,
             assets=assets,
             images=self._images,
         )
-        return self._provider.execute(ProviderRequest(state=state, questions=questions, model=model, assets=assets))
+        request = ProviderRequest(state=state, questions=questions, model=model, assets=assets)
+        response = selected_provider.execute(request)
+        if response.requested_model is None and model is not None:
+            response = replace(response, requested_model=model)
+        return response
 
     @staticmethod
     def _result(response: ProviderResponse, decision: Decision) -> PrimitiveResult | BundleResult:
@@ -156,6 +223,8 @@ class DecisionEngine:
             usage=response.usage,
             raw=response.raw or {},
             request_id=response.request_id,
+            provider=response.provider,
+            requested_model=response.requested_model,
         )
 
     def noul(
@@ -238,11 +307,28 @@ class DecisionEngine:
         *,
         state: Any,
         config: str | Path | None = None,
+        provider: str | ProviderProfile | None = None,
         model: str | None = None,
         assets: Mapping[str, Any] | None = None,
     ) -> PrimitiveResult | BundleResult:
-        decision, projected_state = _load_validated_named_decision(name, state, config)
-        return self.evaluate(decision, state=projected_state, model=model, assets=assets)
+        resolved = resolve_named_decision(
+            name,
+            config=config,
+            provider=provider,
+            engine_provider=self._engine_profile or self._provider_name,
+            model=model,
+            engine_model=self._model_override,
+        )
+        prepared = prepare_named_execution(resolved, state)
+        validate_runtime_decision(resolved.decision)
+        response = self._execute(
+            prepared.state,
+            _compile_questions(resolved.decision),
+            model=resolved.model,
+            assets=assets,
+            provider=self._ensure_provider(resolved.provider),
+        )
+        return self._result(response, resolved.decision)
 
     def run(
         self,
@@ -264,16 +350,21 @@ class DecisionEngine:
             usage=response.usage,
             raw=response.raw or {},
             request_id=response.request_id,
+            provider=response.provider,
+            requested_model=response.requested_model,
         )
 
     def models(self) -> list[dict[str, Any]]:
-        validate_provider_request(self._provider.name, self._provider.capabilities, model_listing=True)
-        return self._provider.models()
+        provider = self.provider
+        validate_provider_request(provider.name, provider.capabilities, model_listing=True)
+        return provider.models()
 
     def close(self) -> None:
-        """Close the provider adapter only when this engine created it."""
-        if self._owns_provider:
-            self._provider.close()
+        """Close provider adapters created by this engine."""
+        for provider in self._owned_providers:
+            provider.close()
+        self._owned_providers.clear()
+        self._owns_provider = False
 
     def __enter__(self) -> DecisionEngine:
         return self
@@ -293,7 +384,7 @@ class AsyncDecisionEngine:
     def __init__(
         self,
         *,
-        provider: str | AsyncDecisionProvider = "typesafe",
+        provider: str | ProviderProfile | AsyncDecisionProvider | None = None,
         api_key: str | None = None,
         model: str | None = None,
         timeout: float | None = None,
@@ -301,55 +392,85 @@ class AsyncDecisionEngine:
         base_url: str | None = None,
     ) -> None:
         self._profile: ProviderProfile | None = None
-        self._model: str | None = None
+        self._engine_profile: ProviderProfile | None = None
+        self._provider_name: str | None = None
+        self._provider: AsyncDecisionProvider | None = None
+        self._injected_provider = False
+        self._owns_provider = False
+        self._owned_providers: list[AsyncDecisionProvider] = []
+        self._api_key = api_key
+        self._model_override = model
+        self._timeout = timeout
         self._images = images
+        self._base_url = base_url
 
-        if not isinstance(provider, str):
+        if isinstance(provider, ProviderProfile):
+            self._engine_profile = provider
+        elif isinstance(provider, str):
+            self._provider_name = provider
+            try:
+                self._engine_profile = resolve_provider(explicit=provider)
+            except ProviderConfigError:
+                self._engine_profile = None
+        elif provider is not None:
             if any(value is not None for value in (api_key, model, timeout, base_url)) or images:
                 raise ProviderConfigError("provider construction options cannot be used with an injected provider")
             if not isinstance(provider, AsyncDecisionProvider) or not _has_native_async_provider_methods(provider):
                 raise ProviderConfigError("provider must implement the native async AsyncDecisionProvider protocol")
             self._provider = provider
-            self._owns_provider = False
+            self._injected_provider = True
             return
 
-        profile = resolve_provider(explicit=provider)
-        self._profile = profile
-        self._model = resolve_model(profile, explicit=model)
-        if profile.adapter == "typesafe-sdk":
-            self._provider = AsyncTypeSafeAdapter(
+        if self._engine_profile is not None:
+            self._provider = _make_async_provider(
+                self._engine_profile,
                 api_key=api_key,
-                model=self._model,
+                model=model,
                 timeout=timeout,
                 images=images,
                 base_url=base_url,
             )
-        else:
-            self._provider = AsyncSystemOneSDKAdapter(
-                profile,
-                api_key=api_key,
-                model=self._model,
-                timeout=timeout,
-                images=images,
-                base_url=base_url,
-            )
+            self._profile = self._engine_profile
+            self._owned_providers.append(self._provider)
+            self._owns_provider = True
+
+    def _ensure_provider(self, profile: ProviderProfile | None = None) -> AsyncDecisionProvider:
+        if self._injected_provider:
+            return cast(AsyncDecisionProvider, self._provider)
+        selected_profile = profile or self._engine_profile or resolve_provider(explicit=self._provider_name)
+        if self._provider is not None and self._profile == selected_profile:
+            return self._provider
+        self._provider = _make_async_provider(
+            selected_profile,
+            api_key=self._api_key,
+            model=self._model_override,
+            timeout=self._timeout,
+            images=self._images,
+            base_url=self._base_url,
+        )
+        self._profile = selected_profile
+        self._owned_providers.append(self._provider)
         self._owns_provider = True
+        return self._provider
 
     @property
     def provider(self) -> AsyncDecisionProvider:
-        """Return the configured asynchronous provider adapter."""
-        return self._provider
+        """Return the active asynchronous provider adapter, creating it lazily."""
+        return self._ensure_provider()
 
     @property
     def native_client(self) -> Any | None:
         """Return the adapter's native async client when exposed."""
-        return getattr(self._provider, "client", None)
+        return getattr(self.provider, "client", None)
 
     def _effective_model(self, explicit: str | None, decision_model: str | None = None) -> str | None:
-        if self._profile is None:
-            return explicit if explicit is not None else decision_model
-        configured_model = explicit if explicit is not None else self._model
-        return resolve_model(self._profile, explicit=configured_model, decision_model=decision_model)
+        profile = self._engine_profile or resolve_provider(explicit=self._provider_name)
+        return resolve_execution_model(
+            call_model=explicit,
+            engine_model=self._model_override,
+            decision_model=decision_model,
+            provider_default=None if self._injected_provider else profile.default_model,
+        )
 
     async def _execute(
         self,
@@ -358,16 +479,21 @@ class AsyncDecisionEngine:
         *,
         model: str | None,
         assets: Mapping[str, Any] | None,
+        provider: AsyncDecisionProvider | None = None,
     ) -> ProviderResponse:
+        selected_provider = provider if provider is not None else self._ensure_provider()
         validate_provider_request(
-            self._provider.name,
-            self._provider.capabilities,
+            selected_provider.name,
+            selected_provider.capabilities,
             questions=questions,
             assets=assets,
             images=self._images,
         )
         request = ProviderRequest(state=state, questions=questions, model=model, assets=assets)
-        return await self._provider.execute(request)
+        response = await selected_provider.execute(request)
+        if response.requested_model is None and model is not None:
+            response = replace(response, requested_model=model)
+        return response
 
     @staticmethod
     def _result(response: ProviderResponse, decision: Decision) -> PrimitiveResult | BundleResult:
@@ -379,6 +505,8 @@ class AsyncDecisionEngine:
             usage=response.usage,
             raw=response.raw or {},
             request_id=response.request_id,
+            provider=response.provider,
+            requested_model=response.requested_model,
         )
 
     async def noul(
@@ -461,11 +589,28 @@ class AsyncDecisionEngine:
         *,
         state: Any,
         config: str | Path | None = None,
+        provider: str | ProviderProfile | None = None,
         model: str | None = None,
         assets: Mapping[str, Any] | None = None,
     ) -> PrimitiveResult | BundleResult:
-        decision, projected_state = _load_validated_named_decision(name, state, config)
-        return await self.evaluate(decision, state=projected_state, model=model, assets=assets)
+        resolved = resolve_named_decision(
+            name,
+            config=config,
+            provider=provider,
+            engine_provider=self._engine_profile or self._provider_name,
+            model=model,
+            engine_model=self._model_override,
+        )
+        prepared = prepare_named_execution(resolved, state)
+        validate_runtime_decision(resolved.decision)
+        response = await self._execute(
+            prepared.state,
+            _compile_questions(resolved.decision),
+            model=resolved.model,
+            assets=assets,
+            provider=self._ensure_provider(resolved.provider),
+        )
+        return self._result(response, resolved.decision)
 
     async def run(
         self,
@@ -487,16 +632,21 @@ class AsyncDecisionEngine:
             usage=response.usage,
             raw=response.raw or {},
             request_id=response.request_id,
+            provider=response.provider,
+            requested_model=response.requested_model,
         )
 
     async def models(self) -> list[dict[str, Any]]:
-        validate_provider_request(self._provider.name, self._provider.capabilities, model_listing=True)
-        return await self._provider.models()
+        provider = self.provider
+        validate_provider_request(provider.name, provider.capabilities, model_listing=True)
+        return await provider.models()
 
     async def close(self) -> None:
-        """Close the provider adapter only when this engine created it."""
-        if self._owns_provider:
-            await self._provider.close()
+        """Close provider adapters created by this engine."""
+        for provider in self._owned_providers:
+            await provider.close()
+        self._owned_providers.clear()
+        self._owns_provider = False
 
     async def __aenter__(self) -> AsyncDecisionEngine:
         return self

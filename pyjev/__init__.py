@@ -52,9 +52,11 @@ from .providers import (
 from .questions import BoxQuestion, ChoiceQuestion, NoulQuestion, ScoreQuestion
 from .recording import (
     DecisionRecord,
+    JSONLRecorder,
     RecordError,
     RecordPrivacy,
     ReplayResult,
+    append_record,
     iter_records,
     load_records,
     reevaluate_record,
@@ -156,6 +158,7 @@ __all__ = [
     "ChoiceDecision",
     "Decision",
     "DecisionRecord",
+    "JSONLRecorder",
     "RecordError",
     "RecordPrivacy",
     "ReplayResult",
@@ -170,6 +173,7 @@ __all__ = [
     "compile_decision",
     "__version__",
     "decide",
+    "append_record",
     "iter_records",
     "load_records",
     "reevaluate_record",

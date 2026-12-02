@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 import pytest
 
+from pyjev import JSONLRecorder, append_record
 from pyjev.decisions import ChoiceDecision
 from pyjev.recording import DecisionRecord, RecordError, RecordPrivacy, iter_records, load_records, write_records
 from pyjev.results import ChoiceResult
@@ -42,6 +43,43 @@ def test_jsonl_writes_and_parses_multiple_default_private_records(tmp_path) -> N
     assert all(json.loads(line)["format"] == "pyjev-decision-record" for line in lines)
     assert [record.record_id for record in loaded] == ["record-1", "record-2"]
     assert all("state" not in record.to_dict() and "raw_response" not in record.to_dict() for record in loaded)
+    assert "usage-secret" not in path.read_text(encoding="utf-8")
+    assert "raw-secret" not in path.read_text(encoding="utf-8")
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_append_record_preserves_history_and_flushes_complete_private_lines(tmp_path) -> None:
+    path = tmp_path / "nested" / "records.jsonl"
+    first = _record("first")
+    first_line = first.to_json()
+    path.parent.mkdir(parents=True)
+    path.write_text(first_line, encoding="utf-8")
+
+    appended_path = append_record(path, _record("second"))
+
+    contents = path.read_text(encoding="utf-8")
+    lines = contents.splitlines()
+    assert appended_path == path
+    assert contents.startswith(first_line + "\n")
+    assert len(lines) == 2
+    assert [record.record_id for record in load_records(path)] == ["first", "second"]
+    assert all("state" not in json.loads(line) and "raw_response" not in json.loads(line) for line in lines)
+    assert "usage-secret" not in contents
+    assert "raw-secret" not in contents
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_jsonl_recorder_supports_explicit_privacy_opt_ins(tmp_path) -> None:
+    path = tmp_path / "sensitive.jsonl"
+    recorder = JSONLRecorder(path, RecordPrivacy(include_state=True, include_raw=True))
+
+    assert recorder.record(_record("sensitive")) == path
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["state"] == {"ticket": "sensitive"}
+    assert data["raw_response"] == {"answer": "yes"}
     assert "usage-secret" not in path.read_text(encoding="utf-8")
     assert "raw-secret" not in path.read_text(encoding="utf-8")
     if os.name != "nt":

@@ -66,6 +66,8 @@ class CalibrationResult:
     empirical_error: float | None
     policy: Policy | None
 
+    requested_model: str | None = None
+
     def to_dict(self) -> dict[str, Any]:
         """Return reproducible calibration evidence without state or raw provider data."""
         return {
@@ -75,6 +77,7 @@ class CalibrationResult:
             "contract_hash": self.contract_hash,
             "provider": self.provider,
             "model": self.model,
+            "requested_model": self.requested_model,
             "binding_hash": self.binding_hash,
             "dataset_hash": self.dataset_hash,
             "signal": self.signal,
@@ -188,6 +191,7 @@ def _calibrate(
         contract_hash=report.contract_hash,
         provider=report.provider,
         model=report.model,
+        requested_model=report.requested_model,
         binding_hash=report.binding_hash,
         dataset_hash=report.dataset_hash,
         signal=signal,

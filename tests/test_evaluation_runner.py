@@ -218,6 +218,9 @@ def test_report_formats_round_trip_deterministically_without_private_state_or_ra
     markdown = report.to_markdown()
 
     assert json.loads(encoded) == report_data
+    assert report_data["format"] == "pyjev.evaluation.report"
+    assert report_data["schema_version"] == 1
+    assert report_data["requested_model"] is None
     assert report.to_json() == encoded
     assert [case["id"] for case in report_data["case_results"]] == ["case-1", "case-2", "case-3", "case-4"]
     assert report_data["metrics"] == report.metrics
@@ -233,3 +236,34 @@ def test_report_formats_round_trip_deterministically_without_private_state_or_ra
     assert "case-1" in markdown_with_cases
     assert "private_state" not in markdown_with_cases
     assert render_evaluation_report(report, format="json", include_cases=True) == encoded
+
+
+def test_evaluation_report_uses_resolved_contract_and_binding_identities(monkeypatch) -> None:
+    from pyjev.evaluation import runner
+
+    resolved = runner.ResolvedDecision(
+        name=DECISION.name,
+        decision=DECISION,
+        config_path=Path(".pyjev.toml"),
+        schema_version=2,
+        provider=SimpleNamespace(name="selected-provider"),
+        model="requested-model",
+        policy_name=None,
+        policy=None,
+        state_schema={"type": "object"},
+        state_include=("case_id",),
+        contract_hash="resolved-contract-hash",
+        binding_hash="resolved-binding-hash",
+        policy_hash=None,
+    )
+
+    def unexpected_identity(*args, **kwargs):
+        raise AssertionError("the report must use resolved identities")
+
+    monkeypatch.setattr(runner, "contract_hash", unexpected_identity)
+    monkeypatch.setattr(runner, "binding_hash", unexpected_identity)
+    report = evaluate_dataset(DECISION, make_dataset(), SyncFakeEngine(), resolved=resolved)  # type: ignore[arg-type]
+
+    assert report.contract_hash == "resolved-contract-hash"
+    assert report.requested_model == "requested-model"
+    assert report.binding_hash == "resolved-binding-hash"

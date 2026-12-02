@@ -68,6 +68,7 @@ class Jev(DecisionEngine):
         adapter = TypeSafeAdapter(api_key=api_key, model=model, timeout=timeout, images=images, client=client)
         super().__init__(provider=adapter)
         self._adapter = adapter
+        self._owned_providers.append(adapter)
         self._owns_provider = True
         self._images = images
 
@@ -194,6 +195,7 @@ class AsyncJev(AsyncDecisionEngine):
         adapter = AsyncTypeSafeAdapter(api_key=api_key, model=model, timeout=timeout, images=images, client=client)
         super().__init__(provider=adapter)
         self._adapter = adapter
+        self._owned_providers.append(adapter)
         self._owns_provider = True
         self._images = images
 

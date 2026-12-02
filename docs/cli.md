@@ -22,11 +22,19 @@ A pluck selector cannot bypass an active confidence gate: when `--min-confidence
 
 ## Commands
 
-Primitive commands are `ask`/`noul`, `choice`, and `score`. Named decisions use `decide`.
-Management commands include `provider list`, `provider show`, `decision list`, `decision show`,
-`decision validate`, and `decision compile`. `auth set`, `auth status`, `auth test`, and
-`auth delete` manage provider-scoped credentials. `run` is the raw mixed-question escape
-hatch; `models` lists models only for adapters that advertise model listing.
+Primitive commands are `ask`/`noul`, `choice`, and `score`. Named decisions use `decide`, which can apply a named policy and append a decision record. Management commands include `provider list`, `provider show`, `decision list`, `decision show`, `decision validate`, and `decision compile`. Evaluation and lifecycle commands include `decision test`, `baseline`, `check`, `calibrate`, `benchmark`, `diff`, `replay`, and `reevaluate`. `auth set`, `auth status`, `auth test`, and `auth delete` manage provider-scoped credentials. `run` is the raw mixed-question escape hatch; `models` lists models only for adapters that advertise model listing.
+
+## Decision lifecycle
+
+`decision baseline NAME --dataset PATH --out PATH` performs a live evaluation and writes a new baseline. It refuses to replace an existing baseline unless `--force` is supplied. `decision check` compares a live candidate with an approved baseline; see [Evaluation workflows](evaluation.md) for dataset, baseline, and quality-threshold details.
+
+`decide --policy NAME` applies a named local policy after the provider result. A policy rejection exits `3`; application code owns review, authorization, and side effects.
+
+`decide --record PATH` appends a state-free, raw-free JSONL record by default. `--record-state` and `--record-raw` are explicit privacy opt-ins and require `--record`; credential fields are redacted in all cases. Existing event logs are preserved.
+
+`decision replay RECORDS.jsonl` reconstructs typed results and applies the decision's configured policy, or an explicit `--policy NAME`. It supports `--record-id`, `--json`, and `--markdown`, makes no provider calls, and does not look up credentials. A rejected policy exits `3`.
+
+`decision reevaluate RECORDS.jsonl` sends opted-in recorded state through the current named contract. It resolves the recorded provider unless `--provider` overrides it, accepts `--model` and `--policy`, and performs a new live request. Without `--out`, it only prints a comparison. `--out PATH` appends new records to a separate file; it never replaces the source log. Missing or contract-invalid state is rejected before provider construction. See [Decision records](recording.md) for privacy and Python API details.
 
 Evaluation datasets, testing, calibration, baselines, diffs, and CI checks are covered in [Evaluation workflows](evaluation.md).
 
@@ -70,21 +78,21 @@ Choice/Score confidence signal, so Noul has no confidence gate.
 
 ## Exit codes
 
-| Exit | Meaning                                                                                           |
-| ---: | ------------------------------------------------------------------------------------------------- |
-|    0 | Successful result and any gate passed                                                             |
-|    1 | Runtime, credential, API, network, or I/O failure                                                 |
-|    2 | Usage or local validation error                                                                   |
-|    3 | Valid Choice/Score result, but the confidence gate failed                                         |
-|    4 | Evaluation quality assertion failed (for example, a test/check threshold or baseline regression). |
+| Exit | Meaning                                                                                                            |
+| ---: | ------------------------------------------------------------------------------------------------------------------ |
+|    0 | Successful result and any gate passed                                                                              |
+|    1 | Runtime, credential, API, network, or I/O failure                                                                  |
+|    2 | Usage or local validation error                                                                                    |
+|    3 | Valid decision result rejected by the caller's policy gate (including confidence gates, replay, or re-evaluation). |
+|    4 | Evaluation quality assertion failed (for example, a test/check threshold or baseline regression).                  |
 
 Keep these codes stable in scripts.
 
 ## Shell composition
 
 These are pyjev-specific automation codes. They are not interchangeable with
-another `jev` CLI's exit-code taxonomy; in particular, pyjev code `3` means a
-valid Choice/Score result failed the caller's confidence gate.
+another `jev` CLI's exit-code taxonomy; code `3` means a valid result failed
+the caller's policy gate.
 
 ```bash
 if TEAM="$(cat ticket.txt | pyjev choice "Route this ticket" \

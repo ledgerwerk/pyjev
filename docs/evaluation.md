@@ -192,20 +192,18 @@ configuration explicitly before using it.
 
 ## Benchmarks and CI boundaries
 
-`decision benchmark` executes every provider named with a repeated
-`--provider` option. Select profiles explicitly, and ensure the decision is
-supported by every selected adapter:
+`decision benchmark` accepts repeated `--provider` values or provider/model pairs with repeated `--binding PROVIDER:MODEL` options. Each binding resolves independently. Do not combine `--binding` with the shared `--model` override.
 
-````bash
 ```bash
-pyjev decision benchmark ticket-route --dataset tests/ticket-route.jsonl --provider typesafe --markdown
-````
+pyjev decision benchmark ticket-route \
+  --dataset tests/ticket-route.jsonl \
+  --binding typesafe:jev-latest \
+  --binding liquid:your-model-id --markdown
+```
 
-To compare profiles, repeat `--provider`. One `--model` override is shared by the runs, so choose a model accepted by every selected profile or rely on configured defaults. Liquid has no default model.
+When using repeated `--provider` options, one `--model` override applies to every run; otherwise each profile uses its configured defaults. Use `--json` to inspect client-observed end-to-end elapsed time and cases per second for each binding. These are client wall-clock aggregates, not provider-side latency.
 
-Benchmarking is live, can incur provider costs, and never falls back when a
-selected provider fails. See [provider capabilities](providers.md) before
-choosing a profile.
+Benchmarking is live, can incur provider costs, and never falls back when a selected provider fails. See [provider capabilities](providers.md) before choosing a profile.
 
 Keep required CI credential-free: run the test suite, static checks, offline
 configuration and dataset validation, and documentation/package builds without

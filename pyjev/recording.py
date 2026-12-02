@@ -9,16 +9,18 @@ import re
 import tempfile
 import uuid
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeAlias
 
+from .context import ResolvedDecision, resolve_named_decision
 from .decisions import (
     BoxDecision,
     BundleDecision,
     ChoiceDecision,
     Decision,
+    DecisionConfigError,
     NamedPolicy,
     NoulDecision,
     ScoreDecision,
@@ -205,6 +207,7 @@ class DecisionRecord:
     result: dict[str, Any] = field(repr=False)
     usage: dict[str, Any] = field(repr=False)
     request_id: str | None
+    requested_model: str | None = None
     _state: Any = field(default=None, repr=False)
     _has_state: bool = field(default=False, repr=False)
     _raw_response: Any = field(default=None, repr=False)
@@ -214,7 +217,7 @@ class DecisionRecord:
         cls,
         decision: Decision,
         result: PrimitiveResult | BundleResult,
-        provider: str,
+        provider: str | None = None,
         *,
         policy: Policy | NamedPolicy | Mapping[str, Any] | None = None,
         state: Any = _MISSING,
@@ -222,6 +225,7 @@ class DecisionRecord:
         timestamp: datetime | None = None,
         state_schema: Any = None,
         state_include: Sequence[str] | None = None,
+        resolved: ResolvedDecision | None = None,
     ) -> DecisionRecord:
         """Create a record from a typed decision result without serializing raw data."""
         if not isinstance(
@@ -233,8 +237,13 @@ class DecisionRecord:
             raise RecordError("decision name must be a nonempty string")
         if not isinstance(result, (NoulResult, ChoiceResult, ScoreResult, BoxResult, BundleResult)):
             raise TypeError("result must be a supported decision result")
-        if not isinstance(provider, str) or not provider.strip():
+        if provider is not None and (not isinstance(provider, str) or not provider.strip()):
             raise RecordError("provider must be a nonempty string")
+        if provider is not None and result.provider is not None and provider != result.provider:
+            raise RecordError("provider does not match the result provider")
+        provider_name = provider if provider is not None else result.provider
+        if not isinstance(provider_name, str) or not provider_name.strip():
+            raise RecordError("provider must be supplied or present on the result")
         model = result.model
         if not isinstance(model, str) or not model:
             raise RecordError("result model must be a nonempty string")
@@ -242,18 +251,37 @@ class DecisionRecord:
             record_id = uuid.uuid4().hex
         if not isinstance(record_id, str) or not record_id.strip():
             raise RecordError("record_id must be a nonempty string")
+        if resolved is not None and not isinstance(resolved, ResolvedDecision):
+            raise TypeError("resolved must be a ResolvedDecision")
+        if resolved is not None and resolved.name != decision.name:
+            raise RecordError("resolved context targets a different decision")
+        requested_model = result.requested_model
+        if requested_model is None and resolved is not None:
+            requested_model = resolved.model
+        if requested_model is not None and (not isinstance(requested_model, str) or not requested_model.strip()):
+            raise RecordError("requested_model must be a nonempty string or null")
+        contract_identity = (
+            resolved.contract_hash
+            if resolved is not None
+            else _contract_hash(decision, state_schema=state_schema, state_include=state_include)
+        )
+        binding_identity = resolved.binding_hash if resolved is not None else _binding_hash(provider_name, model)
+        policy_identity = _policy_hash(policy) if policy is not None else None
+        if resolved is not None and policy is None:
+            policy_identity = resolved.policy_hash
         return cls(
             record_id=record_id,
             timestamp=_record_timestamp(timestamp),
             decision_name=decision.name,
-            contract_hash=_contract_hash(decision, state_schema=state_schema, state_include=state_include),
-            provider=provider,
+            contract_hash=contract_identity,
+            provider=provider_name,
             model=model,
-            binding_hash=_binding_hash(provider, model),
-            policy_hash=_policy_hash(policy) if policy is not None else None,
+            binding_hash=binding_identity,
+            policy_hash=policy_identity,
             result=_result_payload(result),
             usage=dict(result.usage),
             request_id=result.request_id,
+            requested_model=requested_model,
             _state=None if state is _MISSING else state,
             _has_state=state is not _MISSING,
             _raw_response=_raw_payload(result),
@@ -287,11 +315,16 @@ class DecisionRecord:
         if set(decision) != {"name", "contract_hash"}:
             raise RecordError("decision must contain exactly name and contract_hash")
         execution = _record_object(data["execution"], "execution")
-        if set(execution) != {"provider", "model", "binding_hash", "policy_hash"}:
-            raise RecordError("execution must contain exactly provider, model, binding_hash, and policy_hash")
+        required_execution_fields = {"provider", "model", "binding_hash", "policy_hash"}
+        allowed_execution_fields = required_execution_fields | {"requested_model"}
+        if not required_execution_fields.issubset(execution) or set(execution) - allowed_execution_fields:
+            raise RecordError("execution must contain provider, model, binding_hash, and policy_hash")
         policy_hash = execution["policy_hash"]
         if policy_hash is not None:
             policy_hash = _record_string(policy_hash, "policy_hash")
+        requested_model = execution.get("requested_model")
+        if requested_model is not None:
+            requested_model = _record_string(requested_model, "requested_model")
         request_id = data["request_id"]
         if request_id is not None:
             request_id = _sanitize(request_id)
@@ -314,6 +347,7 @@ class DecisionRecord:
             result=_record_result(data["result"]),
             usage=usage,
             request_id=request_id,
+            requested_model=requested_model,
             _state=None if state is _MISSING else state,
             _has_state=state is not _MISSING,
             _raw_response=raw_response,
@@ -323,18 +357,21 @@ class DecisionRecord:
         """Return the canonical record with explicit state/raw opt-ins and credential removal."""
         if not isinstance(privacy, RecordPrivacy):
             raise TypeError("privacy must be a RecordPrivacy value")
+        execution = {
+            "provider": self.provider,
+            "model": self.model,
+            "binding_hash": self.binding_hash,
+            "policy_hash": self.policy_hash,
+        }
+        if self.requested_model is not None:
+            execution["requested_model"] = self.requested_model
         record: dict[str, Any] = {
             "format": _RECORD_FORMAT,
             "schema_version": _RECORD_SCHEMA_VERSION,
             "record_id": self.record_id,
             "timestamp": self.timestamp,
             "decision": {"name": self.decision_name, "contract_hash": self.contract_hash},
-            "execution": {
-                "provider": self.provider,
-                "model": self.model,
-                "binding_hash": self.binding_hash,
-                "policy_hash": self.policy_hash,
-            },
+            "execution": execution,
             "result": self.result,
             "usage": self.usage,
             "request_id": self.request_id,
@@ -431,6 +468,56 @@ def write_records(
             temporary_path.unlink(missing_ok=True)
 
 
+def append_record(
+    path: str | Path,
+    record: DecisionRecord,
+    *,
+    privacy: RecordPrivacy = _DEFAULT_RECORD_PRIVACY,
+) -> Path:
+    """Append one complete, sanitized record without replacing the existing history."""
+    if not isinstance(record, DecisionRecord):
+        raise TypeError("record must be a DecisionRecord")
+    if not isinstance(privacy, RecordPrivacy):
+        raise TypeError("privacy must be a RecordPrivacy value")
+
+    record_path = Path(path).expanduser()
+    line = (record.to_json(privacy=privacy) + "\n").encode("utf-8")
+    descriptor = None
+    try:
+        record_path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(record_path, os.O_APPEND | os.O_CREAT | os.O_RDWR, 0o600)
+        if os.name != "nt":
+            os.fchmod(descriptor, 0o600)
+        prefix = b""
+        if os.fstat(descriptor).st_size:
+            os.lseek(descriptor, -1, os.SEEK_END)
+            if os.read(descriptor, 1) != b"\n":
+                prefix = b"\n"
+        payload = prefix + line
+        written = 0
+        while written < len(payload):
+            written += os.write(descriptor, payload[written:])
+        os.fsync(descriptor)
+        return record_path
+    except OSError as exc:
+        raise RecordError(f"Could not append decision record to {record_path}") from exc
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+@dataclass(frozen=True, slots=True)
+class JSONLRecorder:
+    """Append records to one JSONL file with explicit privacy settings."""
+
+    path: str | Path
+    privacy: RecordPrivacy = _DEFAULT_RECORD_PRIVACY
+
+    def record(self, record: DecisionRecord) -> Path:
+        """Append one record and return the log path."""
+        return append_record(self.path, record, privacy=self.privacy)
+
+
 def _replay_unit(value: Any, label: str, *, allow_none: bool = False) -> float | None:
     if value is None and allow_none:
         return None
@@ -447,6 +534,17 @@ def _replay_required_unit(value: Any, label: str) -> float:
     if number is None:
         raise RecordError(f"{label} must be a finite number")
     return number
+
+
+def _replay_finite_number(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RecordError(f"{label} must be a finite number")
+    try:
+        if not math.isfinite(value):
+            raise RecordError(f"{label} must be a finite number")
+    except OverflowError as exc:
+        raise RecordError(f"{label} must be a finite number") from exc
+    return float(value)
 
 
 def _replay_probability_map(value: Any, label: str) -> dict[str, float]:
@@ -473,6 +571,8 @@ def _typed_result(record: DecisionRecord, payload: Any, *, allow_bundle: bool = 
         "usage": dict(record.usage),
         "raw": {},
         "request_id": record.request_id,
+        "provider": record.provider,
+        "requested_model": record.requested_model,
     }
     if result_type == "noul":
         return NoulResult(value=_replay_required_unit(result["value"], "noul value"), **common)
@@ -490,7 +590,7 @@ def _typed_result(record: DecisionRecord, payload: Any, *, allow_bundle: bool = 
     if result_type == "score":
         confidence = _replay_unit(result["confidence"], "score confidence", allow_none=True)
         return ScoreResult(
-            value=_replay_required_unit(result["value"], "score value"),
+            value=_replay_finite_number(result["value"], "score value"),
             confidence=confidence,
             probabilities=_replay_score_map(result["probabilities"], "score probabilities", probabilities=True),
             legend=_replay_score_map(result["legend"], "score legend", probabilities=False),
@@ -588,27 +688,39 @@ def reevaluate_record(
     if not isinstance(engine, DecisionEngine):
         raise TypeError("engine must be a synchronous DecisionEngine")
     loaded = load_config(config)
+    if validated.decision_name not in loaded.decisions:
+        raise RecordError(f"decision {validated.decision_name!r} is not present in the re-evaluation config")
+    selected_model = validated.model if model is None else model
     try:
-        decision = loaded.decisions[validated.decision_name]
-    except KeyError as exc:
-        raise RecordError(f"decision {validated.decision_name!r} is not present in the re-evaluation config") from exc
-    contract = loaded.state_contracts.get(validated.decision_name)
-    binding = loaded.execution_bindings.get(validated.decision_name)
-    if policy is None and binding is not None and binding.policy is not None:
-        policy = loaded.policies[binding.policy]
+        resolved = resolve_named_decision(
+            validated.decision_name,
+            loaded_config=loaded,
+            engine_provider=engine._engine_profile or engine._provider_name,
+            model=selected_model,
+            engine_model=engine._model_override,
+        )
+    except DecisionConfigError as exc:
+        raise RecordError(f"could not resolve decision {validated.decision_name!r} for re-evaluation") from exc
+    decision = resolved.decision
+    if policy is None:
+        policy = resolved.policy
+    elif _policy_hash(policy) != resolved.policy_hash:
+        resolved = replace(resolved, policy_name=None, policy=None, policy_hash=_policy_hash(policy))
     result = engine.decide(
         validated.decision_name,
         state=validated._state,
         config=loaded.path,
-        model=validated.model if model is None else model,
+        provider=resolved.provider,
+        model=resolved.model,
         assets=assets,
     )
+    if engine._injected_provider:
+        resolved = replace(resolved, binding_hash=_binding_hash(engine.provider, resolved.model))
     return DecisionRecord.from_result(
         decision,
         result,
         engine.provider.name,
         policy=policy,
         state=validated._state,
-        state_schema=contract.state_schema if contract is not None else None,
-        state_include=contract.state_include if contract is not None else None,
+        resolved=resolved,
     )

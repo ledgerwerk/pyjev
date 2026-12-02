@@ -91,6 +91,10 @@ def test_engine_primitive_methods_send_portable_questions_and_preserve_results()
 
     assert isinstance(noul, NoulResult)
     assert isinstance(choice, ChoiceResult)
+    assert choice.provider == "fake"
+    assert choice.requested_model is None
+    assert choice.to_canonical_dict()["type"] == "choice"
+    assert "raw" not in choice.to_canonical_dict()
     assert isinstance(score, ScoreResult)
     assert [type(next(iter(request.questions.values()))) for request in provider.requests] == [
         NoulQuestion,
@@ -118,6 +122,15 @@ def test_engine_evaluate_decide_and_run_return_typed_results(tmp_path) -> None:
     result = engine.evaluate(decision, state={"ticket": "details"}, model="call-model")
     assert isinstance(result, BundleResult)
     assert result.model == "call-model"
+    assert result.provider == "fake"
+    assert result.requested_model == "call-model"
+    assert result.answers["route"].provider == "fake"
+    assert result.answers["route"].requested_model == "call-model"
+    canonical = result.to_canonical_dict()
+    assert canonical["type"] == "bundle"
+    assert canonical["provider"] == "fake"
+    assert canonical["requested_model"] == "call-model"
+    assert "raw" not in canonical
     assert set(result.answers) == {"route", "urgent"}
     assert provider.requests[-1].model == "call-model"
 
@@ -201,6 +214,7 @@ def test_engine_forwards_construction_options_to_the_typesafe_adapter(monkeypatc
         images=True,
         base_url="https://example.com/api",
     )
+    assert isinstance(engine.provider, FakeProvider)
 
     assert captured == {
         "api_key": "offline-test-key",

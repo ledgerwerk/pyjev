@@ -19,6 +19,7 @@ def _report(case_results: tuple[EvaluationCaseResult, ...]) -> EvaluationReport:
         provider="typesafe",
         model="calibration-model",
         binding_hash="binding-hash",
+        requested_model="calibration-requested-model",
         dataset_hash="dataset-hash",
         policy_hash=None,
         case_count=len(case_results),
@@ -81,6 +82,9 @@ def test_confidence_calibration_selects_deterministic_threshold_and_reports_ties
     ]
     assert calibrated.threshold_table[-1].empirical_error is None
     assert "private_detail" not in calibrated.to_json()
+    assert calibrated.to_dict()["format"] == "pyjev-calibration"
+    assert calibrated.to_dict()["schema_version"] == 1
+    assert calibrated.to_dict()["requested_model"] == "calibration-requested-model"
     assert "no statistical guarantee" in calibrated.to_dict()["error_basis"]
 
 

@@ -83,6 +83,44 @@ The useful abstraction is not `jev.decide()` versus `client.system_one()`. It is
 that `ticket-route` is now a project-level contract that can be validated and
 inspected independently, then invoked consistently from multiple surfaces.
 
+## Run decisions through a lifecycle
+
+A named contract can be tested against labeled cases, saved as a reviewed baseline, and checked again after a change. These commands execute the selected provider and require its credentials:
+
+```bash
+pyjev decision test ticket-route \
+  --dataset tests/ticket-route.jsonl \
+  --provider typesafe --max-failed-cases 0 --json
+
+pyjev decision baseline ticket-route \
+  --dataset tests/ticket-route.jsonl \
+  --provider typesafe \
+  --out .pyjev/baselines/ticket-route.json
+
+pyjev decision check ticket-route \
+  --dataset tests/ticket-route.jsonl \
+  --baseline .pyjev/baselines/ticket-route.json \
+  --provider typesafe --fail-on-regression --max-regressions 0
+```
+
+`decision validate` and `decision compile` are offline. Baseline creation does not replace an existing file unless `--force` is supplied. For schema 2 decisions, configure a named policy and apply it at the execution boundary with `decide --policy`; a rejected result exits `3` for caller-owned review.
+
+The `decide --record` option appends privacy-preserving JSONL records. State and raw provider data are omitted unless explicitly opted in. Replay applies a named local policy without provider calls or credentials; re-evaluation is a new live request and never modifies its source log:
+
+```bash
+pyjev decide ticket-route --state-file ticket.json \
+  --record .pyjev/records/ticket-route.jsonl --record-state
+
+pyjev decision replay .pyjev/records/ticket-route.jsonl \
+  --config .pyjev.toml --policy production --json
+
+pyjev decision reevaluate .pyjev/records/ticket-route.jsonl \
+  --config .pyjev.toml --provider typesafe \
+  --out .pyjev/records/reevaluated.jsonl --json
+```
+
+Keep state opt-in and protect record files. `--out` appends re-evaluated records to a separate file; it does not overwrite the source records.
+
 ## Run the same contract with another provider
 
 The quickstart above uses the legacy TypeSafe default. Schema 1 contracts remain valid and continue to select TypeSafe unless a caller explicitly selects another provider. For the built-in Liquid profile, configure its credential and provide the model required by that provider:

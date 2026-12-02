@@ -126,6 +126,9 @@ def _primitive_result(
     response: Any,
     name: str,
     decision: PrimitiveDecision | str,
+    *,
+    provider: str | None = None,
+    requested_model: str | None = None,
 ) -> PrimitiveResult:
     request_id = _request_id(response)
     kind = decision if isinstance(decision, str) else type(decision)
@@ -137,6 +140,8 @@ def _primitive_result(
             usage=_usage(response),
             raw=answer.model_dump(mode="json"),
             request_id=request_id,
+            provider=provider,
+            requested_model=requested_model,
         )
     if kind in ("choice", ChoiceDecision):
         answer = response.choices[name]
@@ -148,6 +153,8 @@ def _primitive_result(
             usage=_usage(response),
             raw=answer.model_dump(mode="json"),
             request_id=request_id,
+            provider=provider,
+            requested_model=requested_model,
         )
     if kind in ("box", BoxDecision):
         answer = response.boxes[name]
@@ -163,6 +170,8 @@ def _primitive_result(
             usage=_usage(response),
             raw=answer.model_dump(mode="json"),
             request_id=request_id,
+            provider=provider,
+            requested_model=requested_model,
         )
     answer = response.scores[name]
     return ScoreResult(
@@ -174,19 +183,32 @@ def _primitive_result(
         usage=_usage(response),
         raw=answer.model_dump(mode="json"),
         request_id=request_id,
+        provider=provider,
+        requested_model=requested_model,
     )
 
 
-def _decision_result(response: Any, decision: Decision) -> PrimitiveResult | BundleResult:
+def _decision_result(
+    response: Any,
+    decision: Decision,
+    *,
+    provider: str | None = None,
+    requested_model: str | None = None,
+) -> PrimitiveResult | BundleResult:
     if not isinstance(decision, BundleDecision):
-        return _primitive_result(response, "answer", decision)
-    answers = {name: _primitive_result(response, name, child) for name, child in decision.questions.items()}
+        return _primitive_result(response, "answer", decision, provider=provider, requested_model=requested_model)
+    answers = {
+        name: _primitive_result(response, name, child, provider=provider, requested_model=requested_model)
+        for name, child in decision.questions.items()
+    }
     return BundleResult(
         answers=answers,
         model=response.model,
         usage=_usage(response),
         raw=response.model_dump(mode="json"),
         request_id=_request_id(response),
+        provider=provider,
+        requested_model=requested_model,
     )
 
 
@@ -204,6 +226,7 @@ class TypeSafeAdapter:
         if client is not None and any(value is not None for value in (api_key, model, timeout, base_url)):
             raise ValueError("api_key, model, timeout, and base_url cannot be used with an injected client")
         self.name = "typesafe"
+        self._model = model
         self.capabilities = TYPESAFE_CAPABILITIES
         self._owns_client = client is None
         self._images = images
@@ -273,6 +296,7 @@ class TypeSafeAdapter:
             usage=_usage(response),
             request_id=_request_id(response),
             raw=self.dump_response(response),
+            requested_model=request.model if request.model is not None else self._model,
         )
 
     def require_box_images_enabled(self, client_name: str) -> None:
@@ -288,10 +312,10 @@ class TypeSafeAdapter:
             self.require_box_images_enabled(client_name)
 
     def normalize_primitive(self, response: Any, name: str, decision: PrimitiveDecision | str) -> PrimitiveResult:
-        return _primitive_result(response, name, decision)
+        return _primitive_result(response, name, decision, provider=self.name, requested_model=self._model)
 
     def normalize_decision(self, response: Any, decision: Decision) -> PrimitiveResult | BundleResult:
-        return _decision_result(response, decision)
+        return _decision_result(response, decision, provider=self.name, requested_model=self._model)
 
     def dump_response(self, response: Any) -> dict[str, Any]:
         return response.model_dump(mode="json")
@@ -320,6 +344,7 @@ class AsyncTypeSafeAdapter:
         if client is not None and any(value is not None for value in (api_key, model, timeout, base_url)):
             raise ValueError("api_key, model, timeout, and base_url cannot be used with an injected client")
         self.name = "typesafe"
+        self._model = model
         self.capabilities = TYPESAFE_CAPABILITIES
         self._owns_client = client is None
         self._images = images
@@ -389,6 +414,7 @@ class AsyncTypeSafeAdapter:
             usage=_usage(response),
             request_id=_request_id(response),
             raw=self.dump_response(response),
+            requested_model=request.model if request.model is not None else self._model,
         )
 
     def require_box_images_enabled(self, client_name: str) -> None:
@@ -404,10 +430,10 @@ class AsyncTypeSafeAdapter:
             self.require_box_images_enabled(client_name)
 
     def normalize_primitive(self, response: Any, name: str, decision: PrimitiveDecision | str) -> PrimitiveResult:
-        return _primitive_result(response, name, decision)
+        return _primitive_result(response, name, decision, provider=self.name, requested_model=self._model)
 
     def normalize_decision(self, response: Any, decision: Decision) -> PrimitiveResult | BundleResult:
-        return _decision_result(response, decision)
+        return _decision_result(response, decision, provider=self.name, requested_model=self._model)
 
     def dump_response(self, response: Any) -> dict[str, Any]:
         return response.model_dump(mode="json")

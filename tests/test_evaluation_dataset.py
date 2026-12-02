@@ -156,6 +156,48 @@ def test_asset_paths_resolve_relative_to_dataset_file_and_remain_hashable(tmp_pa
     json.dumps(dataset.to_dict())
 
 
+def test_asset_content_hash_is_stable_across_dataset_locations_and_tracks_byte_changes(tmp_path) -> None:
+    from pyjev.identity import dataset_hash
+
+    datasets = []
+    for name in ("first", "second"):
+        root = tmp_path / name
+        fixture = root / "fixtures" / "kitchen.jpg"
+        fixture.parent.mkdir(parents=True)
+        fixture.write_bytes(b"same image bytes")
+        row = _case(state={"photo": {"asset": "fixtures/kitchen.jpg"}})
+        datasets.append(load_dataset(_write_dataset(root, [row]), CHOICE))
+
+    first, second = datasets
+    original_hash = dataset_hash(first)
+    assert original_hash == dataset_hash(second)
+    serialized_identity = json.dumps(first.identity_dict())
+    assert str(first.source_path.parent.resolve()) not in serialized_identity
+    assert first.identity_dict()["cases"][0]["state"]["photo"]["sha256"]
+
+    changed_fixture = tmp_path / "first" / "fixtures" / "kitchen.jpg"
+    changed_fixture.write_bytes(b"changed image bytes")
+    changed = load_dataset(first.source_path, CHOICE)
+    assert dataset_hash(changed) != original_hash
+
+
+def test_absolute_asset_reference_is_not_in_dataset_identity(tmp_path) -> None:
+    from pyjev.identity import dataset_hash
+
+    asset = tmp_path / "external" / "kitchen.jpg"
+    asset.parent.mkdir()
+    asset.write_bytes(b"external image bytes")
+    dataset_dir = tmp_path / "dataset"
+    dataset_dir.mkdir()
+    row = _case(state={"photo": {"asset": str(asset)}})
+    dataset = load_dataset(_write_dataset(dataset_dir, [row]), CHOICE)
+
+    identity = json.dumps(dataset.identity_dict())
+    assert str(asset.resolve()) not in identity
+    assert '"asset": "kitchen.jpg"' in identity
+    assert dataset_hash(dataset)
+
+
 def test_missing_or_malformed_assets_fail_during_dataset_loading(tmp_path) -> None:
     missing = _case(state={"photo": {"asset": "fixtures/missing.png"}})
     with pytest.raises(DatasetError, match="cannot read referenced asset"):

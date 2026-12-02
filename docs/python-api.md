@@ -56,8 +56,11 @@ with Jev(model="jev-latest") as jev:
 result = jev.decide("ticket-route", state=ticket, config="ops/.pyjev.toml")
 ```
 
-Explicit call model overrides the decision model. Configuration discovery and schema
-rules are described in [Named decisions](named-decisions.md).
+Provider and model resolution are shared across the named-decision API. An explicit call provider overrides the engine provider, which overrides the decision binding and schema-2 configured default; schema 1 and `Jev` keep the TypeSafe default. For models, call override wins over engine override, decision binding, declaration, then provider default. PyJev never switches providers after an error. Configuration discovery and schema rules are described in [Named decisions](named-decisions.md).
+
+## Decision records
+
+`DecisionRecord.from_result()` captures typed results and identities. Use `write_records()` for an atomic replacement or `append_record()` / `JSONLRecorder` for append-only JSONL history. `replay_record()` and `replay_records()` apply a local policy without provider calls; `reevaluate_record()` explicitly performs a new provider request and requires recorded state. Default serialization omits state and raw provider data. See [Decision records, replay, and re-evaluation](recording.md) for privacy options and CLI workflows.
 
 ## Image inputs (experimental)
 
@@ -101,8 +104,7 @@ credentials. It is useful for review, debugging, and agent tooling.
 `CompiledDecision.fingerprint` is a deterministic SHA-256 identifier for the
 validated declaration. It excludes the runtime state passed to
 `compile_decision()` and does not include credentials or absolute config paths.
-The serialized preview includes `schema = 1`, a reproducible config identifier,
-the fingerprint, and the normalized official SDK request shape.
+The serialized preview includes the configured schema marker (1 or 2), a reproducible config identifier, the contract and binding hashes, the fingerprint, and the normalized official SDK request shape.
 
 ## Injected clients
 
@@ -125,10 +127,7 @@ Use `jev.client` for SDK operations outside pyjev's higher-level surface, or inj
 
 ## Result objects
 
-Use `.value`, `.confidence`, `.probabilities`, and `.legend` as applicable. Every result
-also preserves model, usage, raw answer data, and request ID. `NoulResult.value` remains
-the raw probability of true.
-`BoxResult.value` and `.box` expose normalized edge coordinates; its confidence may be `None`.
+Use `.value`, `.confidence`, `.probabilities`, and `.legend` as applicable. Results preserve the returned model, requested model, provider, usage, raw answer data, and request ID. The legacy `to_dict()` output remains compatible; `to_canonical_dict()` emits PyJev-owned typed result data without the raw provider payload. `NoulResult.value` remains the raw probability of true. `BoxResult.value` and `.box` expose normalized edge coordinates; its confidence may be `None`.
 
 ## Result pipelines
 

@@ -193,6 +193,7 @@ def test_async_engine_forwards_options_and_closes_only_owned_provider(monkeypatc
             images=True,
             base_url="https://example.com/api",
         )
+        provider = engine.provider
         assert captured == {
             "api_key": "offline-key",
             "model": "pinned-model",
@@ -200,7 +201,6 @@ def test_async_engine_forwards_options_and_closes_only_owned_provider(monkeypatc
             "images": True,
             "base_url": "https://example.com/api",
         }
-        provider = engine.provider
         await engine.close()
         assert provider.closed is True
 

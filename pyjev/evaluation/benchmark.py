@@ -27,6 +27,8 @@ class BenchmarkRun:
     metrics: dict[str, Any]
     client_elapsed_seconds: float
 
+    requested_model: str | None = None
+
     @classmethod
     def from_report(cls, report: EvaluationReport, *, client_elapsed_seconds: float) -> BenchmarkRun:
         """Capture usage and end-to-end client time without retaining case payloads."""
@@ -44,6 +46,7 @@ class BenchmarkRun:
             decision_name=report.decision_name,
             provider=report.provider,
             model=report.model,
+            requested_model=report.requested_model,
             contract_hash=report.contract_hash,
             binding_hash=report.binding_hash,
             dataset_hash=report.dataset_hash,
@@ -67,6 +70,7 @@ class BenchmarkRun:
             "decision_name": self.decision_name,
             "provider": self.provider,
             "model": self.model,
+            "requested_model": self.requested_model,
             "contract_hash": self.contract_hash,
             "binding_hash": self.binding_hash,
             "dataset_hash": self.dataset_hash,

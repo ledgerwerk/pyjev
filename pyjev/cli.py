@@ -26,6 +26,7 @@ from typesafe_sdk import (
 from . import __version__
 from .client import Jev
 from .compile import compile_decision
+from .context import ResolvedDecision, prepare_named_execution, resolve_named_decision
 from .credentials import (
     CredentialError,
     credential_file_path,
@@ -41,6 +42,7 @@ from .decisions import (
     ChoiceDecision,
     Decision,
     DecisionConfigError,
+    NamedPolicy,
     NoulDecision,
     ScoreDecision,
     decision_to_dict,
@@ -64,20 +66,32 @@ from .evaluation import (
     diff_baselines,
     load_baseline,
     load_dataset,
+    save_baseline,
 )
 from .evaluation.dataset import DatasetError
 from .evaluation.report import EvaluationReport
 from .identity import canonical_hash, dataset_hash
 from .output import OutputPathError, format_json, validate_pluck_path
 from .output import pluck as pluck_value
-from .policy import ConfidencePolicy, Policy, ProbabilityPolicy, load_policy
+from .pipeline import Rejected
+from .policy import ConfidencePolicy, Policy, ProbabilityPolicy, apply_policy
 from .providers.capabilities import ProviderCapabilityError
 from .providers.profiles import ProviderConfigError, ProviderProfile
-from .providers.registry import available_provider_profiles, get_provider_profile, resolve_model
+from .providers.registry import available_provider_profiles, get_provider_profile
 from .providers.system_one import AsyncSystemOneSDKAdapter
 from .providers.typesafe import AsyncTypeSafeAdapter
+from .recording import (
+    DecisionRecord,
+    RecordError,
+    RecordPrivacy,
+    ReplayResult,
+    append_record,
+    iter_records,
+    reevaluate_record,
+    replay_record,
+)
 from .results import BoxResult, BundleResult, ChoiceResult, NoulResult, ScoreResult
-from .state import StateContractError, load_state_schema, project_state, validate_state
+from .state import StateContractError, project_state, validate_state
 
 EXIT_OK = 0
 EXIT_RUNTIME_ERROR = 1
@@ -553,6 +567,30 @@ def _named_decision_result(
     )
 
 
+def _named_policy_rejections(result: Result, policy: Policy | NamedPolicy) -> list[str]:
+    answers = result.answers if isinstance(result, BundleResult) else {"answer": result}
+    return [name for name, answer in answers.items() if isinstance(apply_policy(answer, policy), Rejected)]
+
+
+def _emit_policy_rejection(
+    rejected: list[str],
+    *,
+    policy_name: str | None,
+    json_output: bool,
+    value_only: bool,
+    pluck: str | None,
+) -> None:
+    if pluck is not None:
+        typer.echo("Error: --pluck is unavailable because the named policy rejected the result.", err=True)
+    elif value_only:
+        typer.echo("Error: --value is unavailable because the named policy rejected the result.", err=True)
+    elif json_output:
+        _print_json({"policy": policy_name, "passed": False, "rejected": rejected})
+    else:
+        typer.echo(f"Named policy {policy_name or 'configured'} rejected the result.", err=True)
+    raise typer.Exit(code=EXIT_CONFIDENCE)
+
+
 @app.command("decide")
 def decide(
     name: str = typer.Argument(..., help="Name declared in .pyjev.toml."),
@@ -561,18 +599,43 @@ def decide(
     state_json: bool = typer.Option(False, "--state-json", help="Decode the state as JSON."),
     model: str | None = typer.Option(None, "--model", help="Override the decision's model."),
     provider: str | None = typer.Option(None, "--provider", help="Override the configured provider."),
+    policy_name: str | None = typer.Option(None, "--policy", help="Named local policy to apply."),
     config: Path | None = typer.Option(None, "--config", help="Path to a .pyjev.toml file."),
     min_confidence: float | None = typer.Option(None, "--min-confidence", help="Exit 3 below this confidence."),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON."),
     value_only: bool = typer.Option(False, "--value", help="Emit only the selected value."),
     pluck: str | None = typer.Option(None, "--pluck", help="Select a dotted key/index path from the result."),
+    record_path: Path | None = typer.Option(None, "--record", help="Append a decision record to a JSONL file."),
+    record_state: bool = typer.Option(False, "--record-state", help="Include input state in the decision record."),
+    record_raw: bool = typer.Option(False, "--record-raw", help="Include sanitized raw provider data in the record."),
 ) -> None:
     _validate_output_options(json_output=json_output, value_only=value_only, pluck=pluck)
     _validate_min_confidence(min_confidence)
+    if record_path is None and (record_state or record_raw):
+        raise typer.BadParameter("--record-state and --record-raw require --record.")
+    if policy_name is not None and not policy_name.strip():
+        raise typer.BadParameter("--policy must be nonempty.")
     try:
-        declaration = load_decision(name, config)
+        resolved = resolve_named_decision(
+            name,
+            config=config,
+            provider=provider,
+            model=model,
+            policy=policy_name,
+        )
     except DecisionConfigError as exc:
         raise _parse_decision_error(exc) from exc
+    declaration = resolved.decision
+    selected_policy = resolved.policy
+    _validate_evaluation_policy(declaration, selected_policy)
+    record_destination = None
+    if record_path is not None:
+        record_destination = record_path.expanduser().resolve()
+        protected_inputs = {resolved.config_path.resolve()}
+        if state_file is not None:
+            protected_inputs.add(state_file.expanduser().resolve())
+        if record_destination in protected_inputs:
+            raise typer.BadParameter("--record must not append to the config or state input.")
     if isinstance(declaration, BoxDecision) or (
         isinstance(declaration, BundleDecision)
         and any(isinstance(child, BoxDecision) for child in declaration.questions.values())
@@ -591,6 +654,34 @@ def decide(
     result = _named_decision_result(
         name, state=value, config=str(config) if config else None, model=model, provider=provider
     )
+    if record_destination is not None:
+        try:
+            record = DecisionRecord.from_result(
+                declaration,
+                result,
+                resolved.provider.name,
+                policy=selected_policy,
+                state=value,
+                resolved=resolved,
+            )
+            append_record(
+                record_destination,
+                record,
+                privacy=RecordPrivacy(include_state=record_state, include_raw=record_raw),
+            )
+        except (RecordError, TypeError) as exc:
+            typer.echo(f"Error: Could not append decision record to {record_destination}.", err=True)
+            raise typer.Exit(code=EXIT_RUNTIME_ERROR) from exc
+    if selected_policy is not None:
+        rejected = _named_policy_rejections(result, selected_policy)
+        if rejected:
+            _emit_policy_rejection(
+                rejected,
+                policy_name=resolved.policy_name,
+                json_output=json_output,
+                value_only=value_only,
+                pluck=pluck,
+            )
     _emit_gated_result(
         result,
         json_output=json_output,
@@ -961,10 +1052,13 @@ def decision_compile(
     state_json: bool = typer.Option(False, "--state-json", help="Decode the state as JSON."),
     model: str | None = typer.Option(None, "--model", help="Override the decision's model."),
     config: Path | None = typer.Option(None, "--config", help="Path to a .pyjev.toml file."),
+    images: bool = typer.Option(False, "--images", help="Validate image support for this request."),
 ) -> None:
     value = _state_value(state, state_file, state_json)
     try:
-        compiled = compile_decision(name, state=value, config=config, model=model)
+        compiled = compile_decision(name, state=value, config=config, model=model, images=images)
+    except ProviderCapabilityError as exc:
+        raise typer.BadParameter(str(exc)) from exc
     except DecisionConfigError as exc:
         raise _parse_decision_error(exc) from exc
     _print_json(compiled.to_dict())
@@ -1002,29 +1096,33 @@ def _select_evaluation_cases(
 
 
 def _prepare_evaluation_states(
-    decision: Decision,
+    resolved: ResolvedDecision,
     dataset: EvaluationDataset,
-    loaded: Any,
 ) -> EvaluationDataset:
-    contract = loaded.state_contracts.get(decision.name)
-    if contract is None:
+    if resolved.state_schema is None and resolved.state_include is None:
         return dataset
-    schema = load_state_schema(contract, loaded.path, decision.name)
     cases = []
     for case in dataset.cases:
-        validate_state(case.source_state, schema, loaded.path, decision.name)
-        state = project_state(case.state, contract.state_include, loaded.path, decision.name)
+        validate_state(case.source_state, resolved.state_schema, resolved.config_path, resolved.name)
+        state = project_state(
+            case.state,
+            resolved.state_include,
+            resolved.config_path,
+            resolved.name,
+        )
         cases.append(replace(case, state=state))
     return replace(dataset, cases=tuple(cases))
 
 
-def _validate_evaluation_policy(decision: Decision, policy: Policy | None) -> None:
+def _validate_evaluation_policy(decision: Decision, policy: Policy | NamedPolicy | None) -> None:
     if policy is None:
         return
     if isinstance(policy, ConfidencePolicy):
         policy_kind = "confidence"
     elif isinstance(policy, ProbabilityPolicy):
         policy_kind = "probability"
+    elif isinstance(policy, NamedPolicy) and policy.type in {"confidence", "probability"}:
+        policy_kind = policy.type
     else:
         raise typer.BadParameter("Unsupported evaluation policy.")
     questions = decision.questions.values() if isinstance(decision, BundleDecision) else (decision,)
@@ -1032,18 +1130,6 @@ def _validate_evaluation_policy(decision: Decision, policy: Policy | None) -> No
         question_kind = "probability" if isinstance(question, NoulDecision) else "confidence"
         if policy_kind != question_kind:
             raise typer.BadParameter(f"The selected policy is not compatible with {type(question).__name__}.")
-
-
-def _resolve_evaluation_profile(loaded: Any, name: str, explicit_provider: str | None) -> ProviderProfile:
-    binding = loaded.execution_bindings.get(name)
-    provider_name = (
-        explicit_provider
-        or (binding.provider if binding is not None else None)
-        or loaded.default_provider
-        or "typesafe"
-    )
-    profile = loaded.providers.get(provider_name)
-    return profile if profile is not None else get_provider_profile(provider_name)
 
 
 def _validate_quality_metrics(
@@ -1146,10 +1232,11 @@ async def _evaluate_dataset_async(
     profile: ProviderProfile,
     *,
     model: str | None,
-    policy: Policy | None,
+    policy: Policy | NamedPolicy | None,
     concurrency: int,
     fail_fast: bool,
     images: bool,
+    resolved: ResolvedDecision | None = None,
 ) -> EvaluationReport:
     adapter = _create_async_evaluation_adapter(profile, model=model, images=images)
     try:
@@ -1161,6 +1248,7 @@ async def _evaluate_dataset_async(
             policy=policy,
             concurrency=concurrency,
             fail_fast=fail_fast,
+            resolved=resolved,
         )
     finally:
         await adapter.close()
@@ -1179,29 +1267,33 @@ def _prepare_evaluation_request(
     min_accuracy: float | None,
     max_error_rate: float | None,
     images: bool,
-) -> tuple[Decision, EvaluationDataset, ProviderProfile, Policy | None, str | None]:
+    disable_policy: bool = False,
+) -> tuple[Decision, EvaluationDataset, ProviderProfile, Policy | NamedPolicy | None, str | None, ResolvedDecision]:
     try:
         loaded = load_config(config)
-        try:
-            declaration = loaded.decisions[name]
-        except KeyError as exc:
-            raise DecisionConfigError(f"{loaded.path}: decision {name!r}: not found") from exc
+        resolved = resolve_named_decision(
+            name,
+            loaded_config=loaded,
+            provider=provider,
+            model=model,
+            policy=policy_name,
+        )
+        if disable_policy:
+            resolved = replace(resolved, policy_name=None, policy=None, policy_hash=None)
+        declaration = resolved.decision
         dataset = load_dataset(dataset_path, declaration)
         dataset = _select_evaluation_cases(dataset, tags=tags, case_ids=case_ids)
-        dataset = _prepare_evaluation_states(declaration, dataset, loaded)
-        binding = loaded.execution_bindings.get(name)
-        selected_policy = policy_name or (binding.policy if binding is not None else None)
-        policy = load_policy(selected_policy, config) if selected_policy is not None else None
+        dataset = _prepare_evaluation_states(resolved, dataset)
+        policy = resolved.policy
         _validate_evaluation_policy(declaration, policy)
-        profile = _resolve_evaluation_profile(loaded, name, provider)
+        profile = resolved.provider
         _validate_quality_metrics(
             declaration,
             dataset,
             min_accuracy=min_accuracy,
             max_error_rate=max_error_rate,
         )
-        decision_model = binding.model if binding is not None and binding.model is not None else declaration.model
-        resolved_model = resolve_model(profile, explicit=model, decision_model=decision_model)
+        resolved_model = resolved.model
         runtime_decision = replace(declaration, model=resolved_model)
         has_box = isinstance(declaration, BoxDecision) or (
             isinstance(declaration, BundleDecision)
@@ -1213,7 +1305,7 @@ def _prepare_evaluation_request(
             raise typer.BadParameter(f"Provider {profile.name!r} does not support images through this adapter.")
     except (DecisionConfigError, DatasetError, ProviderConfigError, StateContractError) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    return runtime_decision, dataset, profile, policy, resolved_model
+    return runtime_decision, dataset, profile, policy, resolved_model, resolved
 
 
 @decision_app.command("test")
@@ -1258,7 +1350,7 @@ def decision_test(
     if policy_name is not None and not policy_name.strip():
         raise typer.BadParameter("--policy must be nonempty.")
 
-    runtime_decision, dataset, profile, policy, resolved_model = _prepare_evaluation_request(
+    runtime_decision, dataset, profile, policy, resolved_model, resolved = _prepare_evaluation_request(
         name,
         dataset_path,
         config,
@@ -1283,6 +1375,7 @@ def decision_test(
                 concurrency=concurrency,
                 fail_fast=fail_fast,
                 images=images,
+                resolved=resolved,
             )
         )
     except (CredentialError, ProviderConfigError, TypeSafeError) as exc:
@@ -1305,6 +1398,94 @@ def decision_test(
     if failed_cases and max_failed_cases is None:
         typer.echo(f"Error: {failed_cases} evaluation cases failed.", err=True)
         raise typer.Exit(code=EXIT_RUNTIME_ERROR)
+
+
+@decision_app.command("baseline")
+def decision_baseline(
+    name: str = typer.Argument(..., help="Name declared in .pyjev.toml."),
+    dataset_path: Path = typer.Option(..., "--dataset", help="JSONL evaluation dataset."),
+    output_path: Path = typer.Option(..., "--out", help="Path for the new baseline JSON file."),
+    config: Path | None = typer.Option(None, "--config", help="Path to a .pyjev.toml file."),
+    provider: str | None = typer.Option(None, "--provider", help="Override the configured provider."),
+    model: str | None = typer.Option(None, "--model", help="Override the decision or provider model."),
+    policy_name: str | None = typer.Option(None, "--policy", help="Named local policy to apply."),
+    concurrency: int = typer.Option(4, "--concurrency", help="Maximum concurrent provider requests."),
+    fail_fast: bool = typer.Option(False, "--fail-fast", help="Stop scheduling cases after the first failure."),
+    tags: list[str] | None = typer.Option(None, "--tag", help="Require this case tag. Repeat for multiple tags."),
+    case_ids: list[str] | None = typer.Option(
+        None, "--case", help="Evaluate only this case ID. Repeat to select cases."
+    ),
+    images: bool = typer.Option(False, "--images", help="Enable experimental image handling for Box cases."),
+    force: bool = typer.Option(False, "--force", help="Allow replacing an existing baseline."),
+    json_output: bool = typer.Option(False, "--json", help="Emit the saved baseline JSON."),
+    markdown_output: bool = typer.Option(False, "--markdown", help="Emit an evaluation summary as Markdown."),
+) -> None:
+    if json_output and markdown_output:
+        raise typer.BadParameter("Use either --json or --markdown, not both.")
+    if concurrency < 1:
+        raise typer.BadParameter("--concurrency must be a positive integer.")
+    if provider is not None and not provider.strip():
+        raise typer.BadParameter("--provider must be nonempty.")
+    if policy_name is not None and not policy_name.strip():
+        raise typer.BadParameter("--policy must be nonempty.")
+
+    destination = output_path.expanduser().resolve()
+    if destination.exists() and not force:
+        raise typer.BadParameter("Baseline output already exists; use --force to overwrite it.")
+
+    runtime_decision, dataset, profile, policy, resolved_model, resolved = _prepare_evaluation_request(
+        name,
+        dataset_path,
+        config,
+        provider=provider,
+        model=model,
+        policy_name=policy_name,
+        tags=tags,
+        case_ids=case_ids,
+        min_accuracy=None,
+        max_error_rate=None,
+        images=images,
+    )
+    if destination in {resolved.config_path.resolve(), dataset_path.expanduser().resolve()}:
+        raise typer.BadParameter("--out must not overwrite the config or dataset.")
+
+    try:
+        report = asyncio.run(
+            _evaluate_dataset_async(
+                runtime_decision,
+                dataset,
+                profile,
+                model=resolved_model,
+                policy=policy,
+                concurrency=concurrency,
+                fail_fast=fail_fast,
+                images=images,
+                resolved=resolved,
+            )
+        )
+    except (CredentialError, ProviderConfigError, TypeSafeError) as exc:
+        typer.echo("Error: Evaluation provider could not be initialized.", err=True)
+        raise typer.Exit(code=EXIT_RUNTIME_ERROR) from exc
+
+    failed_cases = sum(case.error is not None for case in report.case_results)
+    if failed_cases:
+        typer.echo(f"Error: {failed_cases} evaluation cases failed; baseline was not written.", err=True)
+        raise typer.Exit(code=EXIT_RUNTIME_ERROR)
+
+    baseline = EvaluationBaseline.from_report(report)
+    try:
+        save_baseline(destination, baseline)
+    except BaselineError as exc:
+        typer.echo(f"Error: Could not write baseline to {destination}.", err=True)
+        raise typer.Exit(code=EXIT_RUNTIME_ERROR) from exc
+
+    if json_output:
+        typer.echo(baseline.to_json())
+    elif markdown_output:
+        typer.echo(report.render("markdown", include_cases=False))
+        typer.echo(f"\nBaseline: {destination}")
+    else:
+        typer.echo(f"Baseline written to {destination}.")
 
 
 def _calibration_report_text(result: CalibrationResult, *, output_format: str) -> str:
@@ -1446,7 +1627,7 @@ def decision_calibrate(
         if policy_output_path in {config_path, dataset_path.expanduser().resolve()}:
             raise typer.BadParameter("--policy-output must not overwrite the config or dataset.")
 
-    runtime_decision, dataset, profile, _, resolved_model = _prepare_evaluation_request(
+    runtime_decision, dataset, profile, _, resolved_model, resolved = _prepare_evaluation_request(
         name,
         dataset_path,
         config,
@@ -1458,6 +1639,7 @@ def decision_calibrate(
         min_accuracy=None,
         max_error_rate=None,
         images=images,
+        disable_policy=True,
     )
     if kind == "noul-probability" and not isinstance(runtime_decision, NoulDecision):
         raise typer.BadParameter("Noul probability calibration requires a Noul decision.")
@@ -1475,6 +1657,7 @@ def decision_calibrate(
                 concurrency=concurrency,
                 fail_fast=fail_fast,
                 images=images,
+                resolved=resolved,
             )
         )
     except (CredentialError, ProviderConfigError, TypeSafeError) as exc:
@@ -1562,6 +1745,9 @@ def decision_benchmark(
     providers: list[str] | None = typer.Option(
         None, "--provider", help="Explicit provider to benchmark. Repeat to select multiple providers."
     ),
+    bindings: list[str] | None = typer.Option(
+        None, "--binding", help="Provider and model pair in PROVIDER:MODEL form. Repeat to select bindings."
+    ),
     config: Path | None = typer.Option(None, "--config", help="Path to a .pyjev.toml file."),
     model: str | None = typer.Option(None, "--model", help="Override the decision or provider model."),
     policy_name: str | None = typer.Option(None, "--policy", help="Named local policy to apply."),
@@ -1575,12 +1761,27 @@ def decision_benchmark(
     json_output: bool = typer.Option(False, "--json", help="Emit a JSON benchmark report."),
     markdown_output: bool = typer.Option(False, "--markdown", help="Emit a Markdown benchmark report."),
 ) -> None:
-    if not providers:
-        raise typer.BadParameter("Specify at least one provider explicitly with --provider.")
-    if any(not provider.strip() for provider in providers):
-        raise typer.BadParameter("--provider values must be nonempty.")
-    if len(set(providers)) != len(providers):
-        raise typer.BadParameter("--provider values must be unique.")
+    if providers and bindings:
+        raise typer.BadParameter("Use either --provider or --binding, not both.")
+    if bindings:
+        if model is not None:
+            raise typer.BadParameter("Do not combine --binding with the shared --model option.")
+        benchmark_bindings = []
+        for binding in bindings:
+            provider_name, separator, binding_model = binding.partition(":")
+            provider_name = provider_name.strip()
+            binding_model = binding_model.strip()
+            if not separator or not provider_name or not binding_model:
+                raise typer.BadParameter("--binding values must use PROVIDER:MODEL with both values nonempty.")
+            benchmark_bindings.append((provider_name, binding_model))
+    else:
+        if not providers:
+            raise typer.BadParameter("Specify at least one provider explicitly with --provider or --binding.")
+        if any(not provider.strip() for provider in providers):
+            raise typer.BadParameter("--provider values must be nonempty.")
+        if len(set(providers)) != len(providers):
+            raise typer.BadParameter("--provider values must be unique.")
+        benchmark_bindings = [(provider_name, model) for provider_name in providers]
     if concurrency < 1:
         raise typer.BadParameter("--concurrency must be a positive integer.")
     if json_output and markdown_output:
@@ -1589,15 +1790,15 @@ def decision_benchmark(
         raise typer.BadParameter("--policy must be nonempty.")
 
     prepared = []
-    selected_profiles = set()
+    selected_bindings = set()
     expected_dataset_hash = None
-    for provider_name in providers:
-        runtime_decision, dataset, profile, policy, resolved_model = _prepare_evaluation_request(
+    for provider_name, binding_model in benchmark_bindings:
+        runtime_decision, dataset, profile, policy, resolved_model, resolved = _prepare_evaluation_request(
             name,
             dataset_path,
             config,
             provider=provider_name,
-            model=model,
+            model=binding_model,
             policy_name=policy_name,
             tags=tags,
             case_ids=case_ids,
@@ -1605,17 +1806,18 @@ def decision_benchmark(
             max_error_rate=None,
             images=images,
         )
-        if profile.name in selected_profiles:
-            raise typer.BadParameter(f"Provider {profile.name!r} was selected more than once.")
-        selected_profiles.add(profile.name)
+        binding_identity = (profile.name, resolved_model)
+        if binding_identity in selected_bindings:
+            raise typer.BadParameter("A provider/model binding was selected more than once.")
+        selected_bindings.add(binding_identity)
         current_dataset_hash = dataset_hash(dataset)
         if expected_dataset_hash is not None and current_dataset_hash != expected_dataset_hash:
             raise typer.BadParameter("Provider runs resolved different evaluation datasets.")
         expected_dataset_hash = current_dataset_hash
-        prepared.append((runtime_decision, dataset, profile, policy, resolved_model))
+        prepared.append((runtime_decision, dataset, profile, policy, resolved_model, resolved))
 
     runs = []
-    for runtime_decision, dataset, profile, policy, resolved_model in prepared:
+    for runtime_decision, dataset, profile, policy, resolved_model, resolved in prepared:
         started = time.perf_counter()
         try:
             report = asyncio.run(
@@ -1628,6 +1830,7 @@ def decision_benchmark(
                     concurrency=concurrency,
                     fail_fast=fail_fast,
                     images=images,
+                    resolved=resolved,
                 )
             )
         except (CredentialError, ProviderConfigError, TypeSafeError) as exc:
@@ -1883,7 +2086,7 @@ def decision_check(
         baseline = load_baseline(baseline_path)
     except BaselineError as exc:
         raise typer.BadParameter(str(exc)) from exc
-    runtime_decision, dataset, profile, policy, resolved_model = _prepare_evaluation_request(
+    runtime_decision, dataset, profile, policy, resolved_model, resolved = _prepare_evaluation_request(
         name,
         dataset_path,
         config,
@@ -1909,6 +2112,7 @@ def decision_check(
                 concurrency=concurrency,
                 fail_fast=fail_fast,
                 images=images,
+                resolved=resolved,
             )
         )
     except (CredentialError, ProviderConfigError, TypeSafeError) as exc:
@@ -1948,6 +2152,274 @@ def decision_check(
     if failed_cases and max_failed_cases is None:
         typer.echo(f"Error: {failed_cases} evaluation cases failed.", err=True)
         raise typer.Exit(code=EXIT_RUNTIME_ERROR)
+
+
+def _load_cli_records(path: Path, record_id: str | None) -> tuple[DecisionRecord, ...]:
+    if record_id is not None and not record_id.strip():
+        raise typer.BadParameter("--record-id must be nonempty.")
+    try:
+        records = tuple(iter_records(path))
+    except RecordError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if record_id is not None:
+        records = tuple(record for record in records if record.record_id == record_id)
+        if not records:
+            raise typer.BadParameter(f"No decision record has ID {record_id!r}.")
+    if not records:
+        raise typer.BadParameter("The JSONL file contains no decision records.")
+    return records
+
+
+def _named_policy_for_record(loaded, decision_name: str, policy_name: str | None) -> tuple[str, NamedPolicy]:
+    selected_name = policy_name
+    if selected_name is None:
+        binding = loaded.execution_bindings.get(decision_name)
+        selected_name = binding.policy if binding is not None else None
+    if selected_name is None:
+        raise DecisionConfigError(f"decision {decision_name!r} has no configured policy; pass --policy")
+    try:
+        return selected_name, loaded.policies[selected_name]
+    except KeyError as exc:
+        raise DecisionConfigError(f"unknown policy {selected_name!r}") from exc
+
+
+def _gate_outcome_data(outcome) -> dict[str, Any]:
+    gate = outcome.gate
+    return {
+        "passed": outcome.passed,
+        "signal": gate.signal,
+        "observed": gate.observed,
+        "comparator": gate.comparator,
+        "threshold": gate.threshold,
+    }
+
+
+def _replay_entry(record: DecisionRecord, replayed: ReplayResult, policy_name: str) -> dict[str, Any]:
+    outcome = replayed.outcome
+    if isinstance(outcome, dict):
+        outcome_data = {name: _gate_outcome_data(gate) for name, gate in outcome.items()}
+    else:
+        outcome_data = _gate_outcome_data(outcome)
+    return {
+        "record_id": record.record_id,
+        "decision_name": replayed.decision_name,
+        "policy": policy_name,
+        "policy_hash": replayed.policy_hash,
+        "passed": replayed.passed,
+        "outcome": outcome_data,
+    }
+
+
+def _all_policy_gates_passed(passed: bool | dict[str, bool]) -> bool:
+    return all(passed.values()) if isinstance(passed, dict) else passed
+
+
+def _replay_report_text(entries: list[dict[str, Any]], output_format: str) -> str:
+    report = {"format": "pyjev-replay-report", "schema_version": 1, "records": entries}
+    if output_format == "json":
+        return format_json(report)
+    if output_format == "markdown":
+        rows = ["| Record | Decision | Policy | Outcome |", "| --- | --- | --- | --- |"]
+        for entry in entries:
+            outcome = "passed" if _all_policy_gates_passed(entry["passed"]) else "rejected"
+            rows.append(f"| {entry['record_id']} | {entry['decision_name']} | {entry['policy']} | {outcome} |")
+        return "\n".join(rows)
+    lines = [f"Replay: {len(entries)} record(s)"]
+    for entry in entries:
+        outcome = "passed" if _all_policy_gates_passed(entry["passed"]) else "rejected"
+        lines.append(
+            f"{entry['record_id']} {entry['decision_name']}: {outcome} "
+            f"(policy {entry['policy']}, hash {entry['policy_hash']})"
+        )
+    return "\n".join(lines)
+
+
+@decision_app.command("replay")
+def decision_replay(
+    record_path: Path = typer.Argument(..., help="JSONL decision records to replay."),
+    config: Path | None = typer.Option(None, "--config", help="Path to a .pyjev.toml file."),
+    policy_name: str | None = typer.Option(None, "--policy", help="Named local policy to apply."),
+    record_id: str | None = typer.Option(None, "--record-id", help="Replay only this record ID."),
+    json_output: bool = typer.Option(False, "--json", help="Emit a JSON replay report."),
+    markdown_output: bool = typer.Option(False, "--markdown", help="Emit a Markdown replay report."),
+) -> None:
+    if json_output and markdown_output:
+        raise typer.BadParameter("Use either --json or --markdown, not both.")
+    if policy_name is not None and not policy_name.strip():
+        raise typer.BadParameter("--policy must be nonempty.")
+    records = _load_cli_records(record_path, record_id)
+    try:
+        loaded = load_config(config)
+        entries = []
+        for record in records:
+            selected_name, selected_policy = _named_policy_for_record(loaded, record.decision_name, policy_name)
+            replayed = replay_record(record, selected_policy)
+            entries.append(_replay_entry(record, replayed, selected_name))
+    except (DecisionConfigError, RecordError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    output_format = "json" if json_output else "markdown" if markdown_output else "human"
+    typer.echo(_replay_report_text(entries, output_format))
+    if any(not _all_policy_gates_passed(entry["passed"]) for entry in entries):
+        raise typer.Exit(code=EXIT_CONFIDENCE)
+
+
+def _reevaluation_entry(
+    original: DecisionRecord,
+    reevaluated: DecisionRecord,
+    policy_name: str | None,
+    replayed: ReplayResult | None,
+) -> dict[str, Any]:
+    policy_outcome = None
+    if replayed is not None:
+        outcome = replayed.outcome
+        policy_outcome = (
+            {name: _gate_outcome_data(gate) for name, gate in outcome.items()}
+            if isinstance(outcome, dict)
+            else _gate_outcome_data(outcome)
+        )
+    return {
+        "record_id": original.record_id,
+        "new_record_id": reevaluated.record_id,
+        "decision_name": original.decision_name,
+        "provider": reevaluated.provider,
+        "requested_model": reevaluated.requested_model,
+        "model": reevaluated.model,
+        "original_binding_hash": original.binding_hash,
+        "new_binding_hash": reevaluated.binding_hash,
+        "original_result": original.result,
+        "reevaluated_result": reevaluated.result,
+        "changed": canonical_hash(original.result) != canonical_hash(reevaluated.result),
+        "correctness": None,
+        "policy": policy_name,
+        "policy_passed": replayed.passed if replayed is not None else None,
+        "policy_outcome": policy_outcome,
+    }
+
+
+def _reevaluation_report_text(report: dict[str, Any], output_format: str) -> str:
+    entries = report["records"]
+    if output_format == "json":
+        return format_json(report)
+    if output_format == "markdown":
+        rows = [
+            "| Record | Decision | Provider | Requested model | Returned model | Changed | Policy |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ]
+        for entry in entries:
+            if entry["policy_passed"] is None:
+                policy = "not selected"
+            else:
+                policy = "passed" if _all_policy_gates_passed(entry["policy_passed"]) else "rejected"
+            rows.append(
+                f"| {entry['record_id']} | {entry['decision_name']} | {entry['provider']} | "
+                f"{entry['requested_model']} | {entry['model']} | {entry['changed']} | {policy} |"
+            )
+        return "\n".join(rows)
+    lines = [f"Re-evaluation: {len(entries)} record(s)"]
+    for entry in entries:
+        if entry["policy_passed"] is None:
+            policy = "not selected"
+        else:
+            policy = "passed" if _all_policy_gates_passed(entry["policy_passed"]) else "rejected"
+        changed = "changed" if entry["changed"] else "unchanged"
+        lines.append(
+            f"{entry['record_id']} {entry['decision_name']}: {changed}; provider {entry['provider']}; "
+            f"requested model {entry['requested_model']}; returned model {entry['model']}; policy {policy}"
+        )
+    if report["output"] is not None:
+        lines.append(f"Appended reevaluated records to {report['output']}")
+    return "\n".join(lines)
+
+
+@decision_app.command("reevaluate")
+def decision_reevaluate(
+    record_path: Path = typer.Argument(..., help="JSONL decision records to re-evaluate."),
+    provider: str | None = typer.Option(None, "--provider", help="Override the provider recorded for each decision."),
+    model: str | None = typer.Option(None, "--model", help="Override the requested or recorded model."),
+    config: Path | None = typer.Option(None, "--config", help="Path to a .pyjev.toml file."),
+    policy_name: str | None = typer.Option(None, "--policy", help="Named local policy to apply."),
+    record_id: str | None = typer.Option(None, "--record-id", help="Re-evaluate only this record ID."),
+    output_path: Path | None = typer.Option(None, "--out", help="Append reevaluated records to a separate JSONL file."),
+    json_output: bool = typer.Option(False, "--json", help="Emit a JSON re-evaluation report."),
+    markdown_output: bool = typer.Option(False, "--markdown", help="Emit a Markdown re-evaluation report."),
+) -> None:
+    if json_output and markdown_output:
+        raise typer.BadParameter("Use either --json or --markdown, not both.")
+    for option_name, value in (("--provider", provider), ("--model", model), ("--policy", policy_name)):
+        if value is not None and not value.strip():
+            raise typer.BadParameter(f"{option_name} must be nonempty.")
+    records = _load_cli_records(record_path, record_id)
+    if output_path is not None and output_path.expanduser().resolve() == record_path.expanduser().resolve():
+        raise typer.BadParameter("--out must not be the source records file.")
+    try:
+        loaded = load_config(config)
+        if output_path is not None and output_path.expanduser().resolve() == loaded.path.resolve():
+            raise typer.BadParameter("--out must not be the config file.")
+        prepared = []
+        for record in records:
+            if "state" not in record.to_dict(privacy=RecordPrivacy(include_state=True)):
+                raise RecordError(f"record {record.record_id!r} does not contain state; record it with --record-state")
+            selected_provider = provider or record.provider
+            selected_model = model or record.requested_model or record.model
+            resolved = resolve_named_decision(
+                record.decision_name,
+                loaded_config=loaded,
+                provider=selected_provider,
+                model=selected_model,
+                policy=policy_name,
+            )
+            prepare_named_execution(resolved, record._state)
+            prepared.append((record, resolved, resolved.policy, resolved.policy_name))
+    except (DecisionConfigError, RecordError, StateContractError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    reevaluated_records = []
+    report_entries = []
+    try:
+        for original, resolved, selected_policy, selected_policy_name in prepared:
+            with DecisionEngine(provider=resolved.provider, model=resolved.model) as engine:
+                reevaluated = reevaluate_record(
+                    original,
+                    engine,
+                    config=loaded.path,
+                    model=resolved.model,
+                    policy=selected_policy,
+                )
+            replayed = replay_record(reevaluated, selected_policy) if selected_policy is not None else None
+            reevaluated_records.append(reevaluated)
+            report_entries.append(_reevaluation_entry(original, reevaluated, selected_policy_name, replayed))
+    except (
+        CredentialError,
+        DecisionConfigError,
+        ProviderConfigError,
+        ProviderCapabilityError,
+        RecordError,
+        StateContractError,
+        TypeSafeError,
+    ) as exc:
+        typer.echo("Error: Decision re-evaluation could not be completed.", err=True)
+        raise typer.Exit(code=EXIT_RUNTIME_ERROR) from exc
+
+    if output_path is not None:
+        try:
+            for record in reevaluated_records:
+                append_record(output_path, record)
+        except RecordError as exc:
+            typer.echo("Error: Reevaluated records could not be appended.", err=True)
+            raise typer.Exit(code=EXIT_RUNTIME_ERROR) from exc
+    report = {
+        "format": "pyjev-reevaluation-report",
+        "schema_version": 1,
+        "output": str(output_path) if output_path is not None else None,
+        "records": report_entries,
+    }
+    output_format = "json" if json_output else "markdown" if markdown_output else "human"
+    typer.echo(_reevaluation_report_text(report, output_format))
+    if any(
+        entry["policy_passed"] is not None and not _all_policy_gates_passed(entry["policy_passed"])
+        for entry in report_entries
+    ):
+        raise typer.Exit(code=EXIT_CONFIDENCE)
 
 
 @app.command("run")

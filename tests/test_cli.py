@@ -9,7 +9,9 @@ import pyjev.cli as cli
 from pyjev.batch import BatchError
 from pyjev.cli import app
 from pyjev.credentials import CredentialError
+from pyjev.decisions import ChoiceDecision
 from pyjev.evaluation import EvaluationCaseResult, EvaluationReport, save_baseline
+from pyjev.recording import DecisionRecord, RecordPrivacy, load_records, write_records
 from pyjev.results import ChoiceResult
 
 runner = CliRunner()
@@ -693,6 +695,343 @@ def test_text_structured_named_decision_remains_cli_executable(tmp_path: Path, m
     assert "choice=engineering" in result.stdout
 
 
+def test_decide_applies_named_policy_override_and_binding_policy_with_exit_three(tmp_path: Path, monkeypatch) -> None:
+    config = tmp_path / ".pyjev.toml"
+    config.write_text(
+        '[pyjev]\nschema = 2\ndefault_provider = "typesafe"\n\n'
+        '[decision.route]\ntype = "choice"\nquestion = "Choose a route"\npolicy = "production"\n\n'
+        '[decision.route.options]\nyes = "Yes"\nno = "No"\n\n'
+        '[policy.production]\ntype = "confidence"\nminimum = 0.7\n\n'
+        '[policy.strict]\ntype = "confidence"\nminimum = 0.9\n',
+        encoding="utf-8",
+    )
+    result = ChoiceResult("yes", 0.8, {"yes": 0.8, "no": 0.2}, "concrete-model", {}, {})
+    monkeypatch.setattr(cli, "_named_decision_result", lambda *args, **kwargs: result)
+
+    rejected = runner.invoke(app, ["decide", "route", "--config", str(config), "--policy", "strict", "--json"])
+    assert rejected.exit_code == cli.EXIT_CONFIDENCE
+    assert json.loads(rejected.stdout) == {"policy": "strict", "passed": False, "rejected": ["answer"]}
+
+    suppressed = runner.invoke(
+        app,
+        ["decide", "route", "--config", str(config), "--policy", "strict", "--pluck", "value"],
+    )
+    assert suppressed.exit_code == cli.EXIT_CONFIDENCE
+    assert "yes" not in suppressed.output
+    assert "--pluck is unavailable" in suppressed.output
+
+    accepted = runner.invoke(app, ["decide", "route", "--config", str(config), "--value"])
+    assert accepted.exit_code == cli.EXIT_OK
+    assert accepted.stdout.strip() == "yes"
+
+
+def test_decision_baseline_refuses_overwrite_without_force_and_supports_force(tmp_path: Path, monkeypatch) -> None:
+    config, dataset = _decision_test_files(tmp_path)
+    output = tmp_path / "baseline.json"
+    report = _evaluation_report(case_ids=("case-1",), accuracy=1.0, provider="liquid")
+    calls: list[tuple[str, dict]] = []
+
+    async def evaluate(decision, evaluation_dataset, profile, **kwargs):
+        calls.append((profile.name, kwargs))
+        return report
+
+    monkeypatch.setattr(cli, "_evaluate_dataset_async", evaluate)
+    arguments = [
+        "decision",
+        "baseline",
+        "route",
+        "--dataset",
+        str(dataset),
+        "--out",
+        str(output),
+        "--config",
+        str(config),
+        "--provider",
+        "liquid",
+        "--model",
+        "d1.2",
+        "--concurrency",
+        "2",
+        "--fail-fast",
+        "--tag",
+        "smoke",
+        "--case",
+        "case-1",
+        "--json",
+    ]
+
+    created = runner.invoke(app, arguments)
+    assert created.exit_code == cli.EXIT_OK
+    artifact = json.loads(output.read_text(encoding="utf-8"))
+    assert artifact["format"] == "pyjev.evaluation.baseline"
+    assert artifact["schema_version"] == 1
+    assert artifact["case_count"] == 1
+    assert "state" not in artifact
+    assert "raw" not in artifact
+    assert json.loads(created.stdout) == artifact
+    assert calls[0][0] == "liquid"
+    assert calls[0][1]["model"] == "d1.2"
+    assert calls[0][1]["concurrency"] == 2
+    assert calls[0][1]["fail_fast"] is True
+
+    refused = runner.invoke(app, arguments)
+    assert refused.exit_code == cli.EXIT_USAGE
+    assert "use --force to overwrite" in _flatten_cli_output(refused.output)
+    assert len(calls) == 1
+
+    replaced = runner.invoke(app, [*arguments, "--force"])
+    assert replaced.exit_code == cli.EXIT_OK
+    assert len(calls) == 2
+
+
+def test_decide_record_appends_privacy_safe_jsonl_by_default(tmp_path: Path, monkeypatch) -> None:
+    config, _ = _decision_test_files(tmp_path)
+    record_path = tmp_path / "nested" / "records.jsonl"
+    result = ChoiceResult(
+        "yes",
+        0.9,
+        {"yes": 0.9, "no": 0.1},
+        "concrete-model",
+        {"input_tokens": 1, "api_key": "usage-secret"},
+        {
+            "answer": "yes",
+            "api_key": "raw-secret",
+            "Authorization": "Bearer header-secret",
+        },
+    )
+    monkeypatch.setattr(cli, "_named_decision_result", lambda *args, **kwargs: result)
+    arguments = [
+        "decide",
+        "route",
+        "--config",
+        str(config),
+        "--provider",
+        "liquid",
+        "--state",
+        "private-state",
+        "--record",
+        str(record_path),
+    ]
+
+    first = runner.invoke(app, arguments)
+    assert first.exit_code == cli.EXIT_OK
+    first_line = record_path.read_text(encoding="utf-8").splitlines()[0]
+    second = runner.invoke(app, arguments)
+    contents = record_path.read_text(encoding="utf-8")
+    lines = contents.splitlines()
+
+    assert second.exit_code == cli.EXIT_OK
+    assert len(lines) == 2
+    assert lines[0] == first_line
+    data = json.loads(lines[0])
+    assert data["execution"]["provider"] == "liquid"
+    assert data["execution"]["model"] == "concrete-model"
+    assert "state" not in data
+    assert "raw_response" not in data
+    for secret in ("private-state", "usage-secret", "raw-secret", "header-secret"):
+        assert secret not in contents
+
+
+def test_decide_record_privacy_opt_ins_and_flag_dependencies(tmp_path: Path, monkeypatch) -> None:
+    config, _ = _decision_test_files(tmp_path)
+    result = ChoiceResult(
+        "yes",
+        0.9,
+        {"yes": 0.9, "no": 0.1},
+        "model-1",
+        {},
+        {"answer": "yes", "api_key": "raw-secret"},
+    )
+    monkeypatch.setattr(cli, "_named_decision_result", lambda *args, **kwargs: result)
+    output = tmp_path / "opt-in.jsonl"
+    opted_in = runner.invoke(
+        app,
+        [
+            "decide",
+            "route",
+            "--config",
+            str(config),
+            "--provider",
+            "liquid",
+            "--state",
+            "private-state",
+            "--record",
+            str(output),
+            "--record-state",
+            "--record-raw",
+        ],
+    )
+    data = json.loads(output.read_text(encoding="utf-8"))
+
+    assert opted_in.exit_code == cli.EXIT_OK
+    assert data["state"] == "private-state"
+    assert data["raw_response"] == {"answer": "yes"}
+    assert "raw-secret" not in output.read_text(encoding="utf-8")
+
+    missing_record = runner.invoke(
+        app,
+        ["decide", "route", "--config", str(config), "--record-state", "--record-raw"],
+    )
+    assert missing_record.exit_code == cli.EXIT_USAGE
+    assert "require --record" in _flatten_cli_output(missing_record.output)
+
+
+def _decision_record(
+    record_id: str,
+    *,
+    confidence: float = 0.9,
+    model: str = "model-1",
+    state=None,
+    include_state: bool = False,
+) -> DecisionRecord:
+    decision = ChoiceDecision(name="route", question="Choose a route", options={"yes": "Yes", "no": "No"})
+    result = ChoiceResult(
+        "yes",
+        confidence,
+        {"yes": confidence, "no": 1 - confidence},
+        model,
+        {},
+        {"answer": "yes"},
+    )
+    arguments = {"record_id": record_id}
+    if include_state:
+        arguments["state"] = state
+    return DecisionRecord.from_result(decision, result, "liquid", **arguments)
+
+
+def _schema2_policy_config(path: Path) -> Path:
+    path.write_text(
+        "[pyjev]\nschema = 2\n\n"
+        '[decision.route]\ntype = "choice"\nquestion = "Choose a route"\n'
+        'policy = "production"\nstate_schema = { type = "object", required = ["ticket"] }\n\n'
+        '[decision.route.options]\nyes = "Yes"\nno = "No"\n\n'
+        '[policy.production]\ntype = "confidence"\nminimum = 0.8\n',
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_decision_replay_is_offline_and_filters_by_record_id(tmp_path: Path, monkeypatch) -> None:
+    config = _schema2_policy_config(tmp_path / ".pyjev.toml")
+    records_path = tmp_path / "records.jsonl"
+    write_records(records_path, [_decision_record("accepted"), _decision_record("rejected", confidence=0.4)])
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("offline replay must not construct providers or look up credentials")
+
+    monkeypatch.setattr(cli, "DecisionEngine", fail_if_called)
+    monkeypatch.setattr(cli, "get_api_key", fail_if_called)
+    accepted = runner.invoke(
+        app,
+        [
+            "decision",
+            "replay",
+            str(records_path),
+            "--config",
+            str(config),
+            "--policy",
+            "production",
+            "--record-id",
+            "accepted",
+            "--json",
+        ],
+    )
+    rejected = runner.invoke(
+        app,
+        [
+            "decision",
+            "replay",
+            str(records_path),
+            "--config",
+            str(config),
+            "--policy",
+            "production",
+            "--record-id",
+            "rejected",
+            "--json",
+        ],
+    )
+
+    assert accepted.exit_code == cli.EXIT_OK
+    assert json.loads(accepted.stdout)["records"][0]["passed"] is True
+    assert rejected.exit_code == cli.EXIT_CONFIDENCE
+    assert json.loads(rejected.stdout)["records"][0]["passed"] is False
+
+
+def test_decision_reevaluate_rejects_missing_or_invalid_recorded_state_before_provider(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config = _schema2_policy_config(tmp_path / ".pyjev.toml")
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("invalid state must be rejected before provider construction")
+
+    monkeypatch.setattr(cli, "DecisionEngine", fail_if_called)
+    missing_path = tmp_path / "missing.jsonl"
+    write_records(missing_path, [_decision_record("missing")])
+    missing = runner.invoke(app, ["decision", "reevaluate", str(missing_path), "--config", str(config)])
+    invalid_path = tmp_path / "invalid.jsonl"
+    write_records(
+        invalid_path,
+        [_decision_record("invalid", state={"wrong": "value"}, include_state=True)],
+        privacy=RecordPrivacy(include_state=True),
+    )
+    invalid = runner.invoke(app, ["decision", "reevaluate", str(invalid_path), "--config", str(config)])
+
+    assert missing.exit_code == cli.EXIT_USAGE
+    assert "does not contain state" in _flatten_cli_output(missing.output)
+    assert invalid.exit_code == cli.EXIT_USAGE
+    assert "JSON Schema" in _flatten_cli_output(invalid.output)
+
+
+def test_decision_reevaluate_appends_output_without_changing_source_records(tmp_path: Path, monkeypatch) -> None:
+    config = _schema2_policy_config(tmp_path / ".pyjev.toml")
+    source_path = tmp_path / "source.jsonl"
+    source_record = _decision_record("source", state={"ticket": "a"}, include_state=True)
+    write_records(source_path, [source_record], privacy=RecordPrivacy(include_state=True))
+    source_contents = source_path.read_bytes()
+    output_path = tmp_path / "output.jsonl"
+    write_records(output_path, [_decision_record("existing")])
+    new_record = _decision_record("reevaluated", confidence=0.95, model="model-2")
+    captured = {}
+
+    class FakeEngine:
+        def __init__(self, *, provider, model):
+            captured["provider"] = provider.name
+            captured["model"] = model
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return None
+
+    def fake_reevaluate(record, engine, **kwargs):
+        captured["state"] = record._state
+        captured["policy"] = kwargs["policy"]
+        return new_record
+
+    monkeypatch.setattr(cli, "DecisionEngine", FakeEngine)
+    monkeypatch.setattr(cli, "reevaluate_record", fake_reevaluate)
+    result = runner.invoke(
+        app,
+        ["decision", "reevaluate", str(source_path), "--config", str(config), "--out", str(output_path), "--json"],
+    )
+
+    assert result.exit_code == cli.EXIT_OK
+    assert source_path.read_bytes() == source_contents
+    assert [record.record_id for record in load_records(output_path)] == ["existing", "reevaluated"]
+    assert captured["provider"] == "liquid"
+    assert captured["model"] == "model-1"
+    assert captured["state"] == {"ticket": "a"}
+    assert captured["policy"].type == "confidence"
+    assert captured["policy"].minimum == 0.8
+    report = json.loads(result.stdout)
+    assert report["records"][0]["changed"] is True
+    assert report["records"][0]["new_binding_hash"] != report["records"][0]["original_binding_hash"]
+    assert report["records"][0]["policy_passed"] is True
+
+
 def _decision_test_files(tmp_path: Path) -> tuple[Path, Path]:
     config = tmp_path / ".pyjev.toml"
     config.write_text(
@@ -1012,7 +1351,7 @@ def _decision_check_report(dataset_identity: str, *, regressed: bool) -> Evaluat
 
 def _decision_check_files(tmp_path: Path) -> tuple[Path, Path, Path]:
     config, dataset_path = _decision_test_files(tmp_path)
-    _, dataset, _, _, _ = cli._prepare_evaluation_request(
+    _, dataset, _, _, _, _ = cli._prepare_evaluation_request(
         "route",
         dataset_path,
         config,
@@ -1034,7 +1373,7 @@ def _decision_check_files(tmp_path: Path) -> tuple[Path, Path, Path]:
 
 def test_decision_check_quality_failure_returns_four_with_summary(tmp_path: Path, monkeypatch) -> None:
     config, dataset, baseline = _decision_check_files(tmp_path)
-    _, selected_dataset, _, _, _ = cli._prepare_evaluation_request(
+    _, selected_dataset, _, _, _, _ = cli._prepare_evaluation_request(
         "route",
         dataset,
         config,
@@ -1074,7 +1413,7 @@ def test_decision_check_quality_failure_returns_four_with_summary(tmp_path: Path
 
 def test_decision_check_success_returns_compact_summary(tmp_path: Path, monkeypatch) -> None:
     config, dataset, baseline = _decision_check_files(tmp_path)
-    _, selected_dataset, _, _, _ = cli._prepare_evaluation_request(
+    _, selected_dataset, _, _, _, _ = cli._prepare_evaluation_request(
         "route",
         dataset,
         config,
@@ -1119,7 +1458,7 @@ def test_decision_check_rejects_stale_baseline_before_evaluation(tmp_path: Path,
 
 def _decision_calibration_files(tmp_path: Path) -> tuple[Path, Path, str]:
     config, dataset_path = _decision_test_files(tmp_path)
-    _, dataset, _, _, _ = cli._prepare_evaluation_request(
+    _, dataset, _, _, _, _ = cli._prepare_evaluation_request(
         "route",
         dataset_path,
         config,
@@ -1262,13 +1601,16 @@ def test_decision_calibrate_refuses_to_overwrite_config(tmp_path: Path, monkeypa
     assert config.read_bytes() == original_config
 
 
-def _decision_benchmark_report(provider: str, dataset_identity: str) -> EvaluationReport:
+def _decision_benchmark_report(
+    provider: str, dataset_identity: str, *, requested_model: str | None = None
+) -> EvaluationReport:
     return EvaluationReport(
         decision_name="route",
         contract_hash="contract-hash",
         provider=provider,
         model=f"{provider}-model",
         binding_hash=f"{provider}-binding",
+        requested_model=requested_model,
         dataset_hash=dataset_identity,
         policy_hash=None,
         case_count=2,
@@ -1314,6 +1656,46 @@ def test_decision_benchmark_runs_only_explicitly_selected_providers(tmp_path: Pa
     assert [run["provider"] for run in runs] == ["typesafe", "liquid"]
     assert all(run["usage"]["total_tokens"] == 6 for run in runs)
     assert all(run["client_observed_latency"]["scope"] == "evaluation_end_to_end" for run in runs)
+
+
+def test_decision_benchmark_resolves_each_provider_model_binding_independently(tmp_path: Path, monkeypatch) -> None:
+    config, dataset, _ = _decision_calibration_files(tmp_path)
+    executed: list[tuple[str, str | None]] = []
+
+    async def evaluate(decision, evaluation_dataset, profile, **kwargs):
+        model = kwargs["model"]
+        executed.append((profile.name, model))
+        return _decision_benchmark_report(
+            profile.name,
+            cli.dataset_hash(evaluation_dataset),
+            requested_model=model,
+        )
+
+    monkeypatch.setattr(cli, "_evaluate_dataset_async", evaluate)
+    result = runner.invoke(
+        app,
+        [
+            "decision",
+            "benchmark",
+            "route",
+            "--dataset",
+            str(dataset),
+            "--config",
+            str(config),
+            "--binding",
+            "typesafe:jev-latest",
+            "--binding",
+            "liquid:d1.2",
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == cli.EXIT_OK
+    assert executed == [("typesafe", "jev-latest"), ("liquid", "d1.2")]
+    runs = json.loads(result.stdout)["runs"]
+    assert [run["provider"] for run in runs] == ["typesafe", "liquid"]
+    assert [run["requested_model"] for run in runs] == ["jev-latest", "d1.2"]
+    assert [run["model"] for run in runs] == ["typesafe-model", "liquid-model"]
 
 
 def test_decision_benchmark_requires_explicit_provider_without_default_fallback(tmp_path: Path, monkeypatch) -> None:

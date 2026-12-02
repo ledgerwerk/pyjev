@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import math
+from dataclasses import replace
 
 import pytest
 
 from pyjev.decisions import ChoiceDecision, ExecutionBinding, NamedPolicy
 from pyjev.identity import (
+    ExecutionBindingIdentity,
     binding_hash,
     canonical_hash,
     contract_hash,
@@ -76,6 +78,20 @@ def test_binding_policy_execution_and_dataset_hashes_cover_their_own_domains() -
     assert liquid_binding != binding_hash("typesafe", "d1.2")
     assert liquid_binding != binding_hash("liquid", "another-model")
     assert binding_hash(liquid, "d1.2") != binding_hash(typesafe, "d1.2")
+    identity = ExecutionBindingIdentity(
+        provider="liquid",
+        adapter=liquid.adapter,
+        model="d1.2",
+        base_url=liquid.base_url,
+    )
+    credential_variant = replace(
+        liquid,
+        credential_env="OTHER_API_KEY",
+        capabilities=replace(liquid.capabilities, images=not liquid.capabilities.images),
+    )
+    assert binding_hash(identity) == liquid_binding
+    assert binding_hash(credential_variant, "d1.2") == liquid_binding
+    assert binding_hash(replace(liquid, base_url="https://api.liquid.ai/other"), "d1.2") != liquid_binding
 
     production = NamedPolicy(type="confidence", minimum=0.86)
     assert policy_hash(production) == policy_hash({"type": "confidence", "minimum": 0.86})
