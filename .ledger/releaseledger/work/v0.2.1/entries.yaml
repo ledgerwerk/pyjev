@@ -1,0 +1,27 @@
+schema: releaseledger.entry-batch.v1
+operation: create
+schema_version: 1
+object_type: release_entry_batch
+release_version: v0.2.1
+git_base_ref: ad8ec8bcde8213a857d0385eb835c12cebfe7b4b
+git_base_sha: ad8ec8bcde8213a857d0385eb835c12cebfe7b4b
+git_head_ref: c1e399e70deae1429e1b8e5cd2cd97913cbd8463
+git_head_sha: c1e399e70deae1429e1b8e5cd2cd97913cbd8463
+include_merges: nontrivial
+entries:
+  - kind: added
+    summary: Added CLI decision recording, provider-free policy replay, and explicit live re-evaluation
+    status: accepted
+    source_refs:
+      - git:c1e399e70deae1429e1b8e5cd2cd97913cbd8463
+    paths: [pyjev/cli.py, pyjev/recording.py]
+  - kind: added
+    summary: Added independent provider and model bindings for live benchmarks
+    status: accepted
+    sources: [git:c1e399e70deae1429e1b8e5cd2cd97913cbd8463]
+    paths: [pyjev/evaluation/benchmark.py, docs/evaluation.md]
+  - kind: changed
+    summary: Improved named-decision provider and model resolution, execution identities, and canonical result serialization
+    status: accepted
+    sources: [git:c1e399e70deae1429e1b8e5cd2cd97913cbd8463]
+    paths: [pyjev/context.py, pyjev/engine.py, pyjev/results.py]
